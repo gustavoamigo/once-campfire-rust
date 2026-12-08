@@ -7,8 +7,11 @@ faster or better.
 
 - The Rails app is still the reference for anything not deliberately changed: when in doubt about
   existing behavior, read the Ruby.
-- Stay compatible with existing installs unless told otherwise: the SQLite schema, the storage
-  layout, and signed/encrypted cookies (so people stay signed in across an upgrade).
+- Stay compatible with existing installs unless told otherwise: the storage layout and
+  signed/encrypted cookies (so people stay signed in across an upgrade). This fork's database is
+  PostgreSQL, so an install's SQLite database doesn't carry over.
+- Tests need PostgreSQL: `CAMPFIRE_TEST_DATABASE_URL` names a server where they may create
+  databases (see `crates/pg/src/scratch.rs`).
 - List every deliberate divergence under "Known differences" in `README.md`, and update the tests
   and parity masks it affects.
 - Port-owned frontend changes go in `crates/assets/overrides/`, which shadows the reference's assets
@@ -22,7 +25,8 @@ faster or better.
 | `crates/rails_compat` | `rails_compat` | Rails signing/encryption/serialization contracts and the Rails formats several crates write (`ActiveSupport::JSON`, `Content-Disposition`), verified by `vectors/`, and the app's `Clock` (`Time.current`, and time travel for tests) |
 | `crates/kit` | `campfire_kit` | Axum adapter, `Ctx`, params, cookies, session, forgery protection, flash, formats, responses, gzip, and the front server (TLS, ACME, HTTP/2, response cache) |
 | `crates/routes` | `campfire_routes` | Path helpers mirroring `config/routes.rb` |
-| `crates/db` | `campfire_db` | rusqlite over the existing schema, models, queries, fixtures loader |
+| `crates/pg` | `campfire_pg` (as `rusqlite`) | The part of rusqlite's API the app uses, on PostgreSQL through `tokio-postgres`; scratch databases for tests |
+| `crates/db` | `campfire_db` | The schema on PostgreSQL, models, queries, fixtures loader |
 | `crates/richtext` | `campfire_richtext` | Action Text content pipeline: sanitize, attachments, autolink, plain text |
 | `crates/storage` | `campfire_storage` | Active Storage-compatible blobs, disk service, variants (libvips), previews (ffmpeg) |
 | `crates/cable` | `campfire_cable` | Action Cable protocol server, its WebSocket implementation, and in-process pub/sub |
