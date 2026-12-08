@@ -1,13 +1,14 @@
 //! Private, authenticated whole responses, following the C port's versioned response cache.
 //!
-//! Authentication and room access run before every lookup. A separate SQLite connection observes
-//! commits from every writer; its version is captured before authentication and checked again at
-//! lookup and admission. Thus a commit during authentication or rendering cannot populate the
+//! Authentication and room access run before every lookup. A separate connection observes
+//! commits from every writer, the app's or not: its version is the server's current snapshot,
+//! which changes whenever a transaction that wrote commits (and, conservatively, when one starts
+//! writing). The version is captured before authentication and checked again at lookup and
+//! admission. Thus a commit during authentication or rendering cannot populate the
 //! new version with an old authorization snapshot. Cookies, flash, HEAD and conditional GET
 //! still go through the kit on a hit. Only the completed, bounded identity/gzip representation is
 //! retained; Rust's Sec-Fetch-Site protection does not put CSRF secrets in these pages.
 
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use axum::middleware::Next;
 use campfire_kit::front::{CachedResponse, MemoryCache};
 use campfire_kit::{Body, Ctx, Response};
 use http_body_util::BodyExt;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::app::AppCtx;
@@ -38,13 +39,16 @@ pub struct Store {
 
 struct Observer {
     db: Connection,
-    data_version: i64,
+    data_version: String,
     generation: u64,
 }
 
+/// What SQLite's `PRAGMA data_version` told: a value that changes once another connection commits.
+const DATA_VERSION: &str = "SELECT pg_current_snapshot()::text";
+
 impl Observer {
     fn version(&mut self) -> rusqlite::Result<u64> {
-        let current = self.db.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let current: String = self.db.query_row(DATA_VERSION, [], |row| row.get(0))?;
         if current != self.data_version {
             self.generation += 1;
             self.data_version = current;
@@ -54,10 +58,10 @@ impl Observer {
 }
 
 impl Store {
-    pub fn open(path: &Path, capacity: usize) -> rusqlite::Result<Arc<Self>> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        db.busy_timeout(Duration::from_millis(50))?;
-        let data_version = db.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+    pub fn open(url: &str, capacity: usize) -> rusqlite::Result<Arc<Self>> {
+        let db = Connection::connect(url)?;
+        db.execute_batch("SET default_transaction_read_only = on")?;
+        let data_version = db.query_row(DATA_VERSION, [], |row| row.get(0))?;
         Ok(Arc::new(Self {
             observer: Mutex::new(Observer { db, data_version, generation: 0 }),
             enabled: capacity != 0,

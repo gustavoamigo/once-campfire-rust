@@ -1,12 +1,15 @@
-//! The schema exactly as `bin/rails db:prepare` creates it on a fresh database, and the
-//! connection settings from `reference/config/database.yml` plus the sqlite3 adapter's
-//! `DEFAULT_PRAGMAS`.
+//! The schema as `bin/rails db:prepare` would create it on PostgreSQL, and the connection
+//! settings.
 //!
-//! `schema.sql` is the `sqlite_master` of a database the reference app created with
-//! `db:prepare` (loading `reference/db/schema.rb`), minus the objects SQLite derives on its
-//! own (FTS5 shadow tables, `sqlite_sequence`, autoindexes). A fresh `db:prepare` loads
-//! `schema.rb`, so columns come out in alphabetical order; databases that were migrated keep
-//! migration order. All queries in this crate name their columns, so both work: most read them
+//! `schema.sql` is `reference/db/schema.rb` in the PostgreSQL adapter's types: `t.integer` is
+//! `integer`, `t.bigint` and ids are `bigint`, `t.datetime` is `timestamp(6)` (UTC, without a
+//! zone, as Rails writes it), `t.string` is `character varying`. Two differences from what the
+//! adapter would make: ids are identity columns rather than `bigserial`, and foreign keys are
+//! `DEFERRABLE`, which lets the fixture loader defer them as SQLite's `defer_foreign_keys` did.
+//! FTS5's `message_search_index` is a table of the same two columns, `rowid` and `body` (the
+//! message's words, as FTS5 split them), with a GIN index over `to_tsvector('english', body)`
+//! (see `models/message.rs`). Columns are in
+//! alphabetical order, as a fresh `db:prepare` loads them. All queries in this crate name their columns, so both work: most read them
 //! by name, and the hot models (`sql::columns!`) select a list of them and read by position in
 //! that list, never by position over `*`.
 
@@ -54,18 +57,13 @@ pub const ADDITIONS: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS "index_messages_on_room_id_and_updated_at" ON "messages" ("room_id", "updated_at")"#,
 ];
 
-/// `timeout: 5000` in `config/database.yml`.
-pub const BUSY_TIMEOUT_MS: u64 = 5000;
+/// `timeout: 5000` in `config/database.yml`, SQLite's busy timeout, here the longest a statement
+/// waits for a lock.
+pub const LOCK_TIMEOUT_MS: u64 = 5000;
 
-/// Applies the per-connection settings Rails applies (`SQLite3Adapter#configure_connection`),
-/// except `mmap_size`: every reader remaps a memory-mapped database after each commit.
+/// Per-connection settings. The connection already runs in UTC (`campfire_pg`).
 pub fn configure_connection(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    conn.pragma_update(None, "journal_mode", "wal")?;
-    conn.pragma_update(None, "synchronous", "normal")?;
-    conn.pragma_update(None, "journal_size_limit", 67_108_864)?;
-    conn.pragma_update(None, "cache_size", 2000)?;
+    conn.execute_batch(&format!("SET lock_timeout = {LOCK_TIMEOUT_MS}"))?;
     Ok(())
 }
 
@@ -142,7 +140,7 @@ fn set_internal_metadata(conn: &Connection, key: &str, value: &str, now: Timesta
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
-    Ok(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")?.exists([name])?)
+    Ok(conn.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?")?.exists([name])?)
 }
 
 #[cfg(test)]
@@ -171,38 +169,50 @@ mod tests {
 
     #[test]
     fn prepare_loads_then_is_idempotent() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_scratch().unwrap();
         assert_eq!(prepare(&mut conn, "production", &SystemClock).unwrap(), Prepared::Loaded);
         assert_eq!(prepare(&mut conn, "production", &SystemClock).unwrap(), Prepared::UpToDate);
 
-        let first: String = conn.query_row("SELECT version FROM schema_migrations ORDER BY rowid LIMIT 1", [], |r| r.get(0)).unwrap();
-        assert_eq!(first, "20251212154340");
+        let latest: String = conn.query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(latest, "20251212154340");
         let sha: String = conn.query_row("SELECT value FROM ar_internal_metadata WHERE key = 'schema_sha1'", [], |r| r.get(0)).unwrap();
         assert_eq!(sha, SCHEMA_SHA1);
         conn.execute("INSERT INTO message_search_index(rowid, body) VALUES (1, 'running dogs')", []).unwrap();
-        let hit: i64 = conn.query_row("SELECT rowid FROM message_search_index WHERE body MATCH 'run'", [], |r| r.get(0)).unwrap();
-        assert_eq!(hit, 1, "porter tokenizer");
+        let hit: i64 = conn
+            .query_row(
+                "SELECT rowid FROM message_search_index WHERE to_tsvector('english', body) @@ to_tsquery('english', 'run')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit, 1, "English stemming");
     }
 
-    fn query_plan(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
-        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let rows = stmt.query_map(params, |r| r.get::<_, String>(3)).unwrap();
-        rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("; ")
+    /// The plan PostgreSQL picks when it may not scan a whole table (nor, with `sorts: false`,
+    /// sort what an index could have given in order), which on these empty tables shows whether
+    /// an index serves the query.
+    fn query_plan(conn: &Connection, sql: &str, params: impl rusqlite::Params, sorts: bool) -> String {
+        conn.execute_batch(if sorts { "SET enable_seqscan = off" } else { "SET enable_seqscan = off; SET enable_sort = off" }).unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
+        let rows = stmt.query_map(params, |r| r.get::<_, String>(0)).unwrap();
+        let plan = rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("; ");
+        conn.execute_batch("RESET enable_seqscan; RESET enable_sort").unwrap();
+        plan
     }
 
     #[test]
     fn prepare_adds_the_room_paging_index_to_new_and_existing_databases() {
         let last_page = r#"SELECT * FROM "messages" WHERE "room_id" = 1 ORDER BY "created_at" DESC LIMIT 40"#;
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_scratch().unwrap();
         prepare(&mut conn, "production", &SystemClock).unwrap();
-        let plan = query_plan(&conn, last_page, []);
-        assert!(plan.contains("index_messages_on_room_id_and_created_at") && !plan.contains("TEMP B-TREE"), "{plan}");
+        let plan = query_plan(&conn, last_page, [], false);
+        assert!(plan.contains("index_messages_on_room_id_and_created_at") && !plan.contains("Sort"), "{plan}");
 
         // A database the Rails app created doesn't have it until the app boots on it.
         conn.execute_batch(r#"DROP INDEX "index_messages_on_room_id_and_created_at""#).unwrap();
-        assert!(query_plan(&conn, last_page, []).contains("TEMP B-TREE"));
+        assert!(query_plan(&conn, last_page, [], false).contains("Sort"));
         assert_eq!(prepare(&mut conn, "production", &SystemClock).unwrap(), Prepared::UpToDate);
-        assert!(!query_plan(&conn, last_page, []).contains("TEMP B-TREE"));
+        assert!(!query_plan(&conn, last_page, [], false).contains("Sort"));
     }
 
     /// A refresh finds the few messages updated since through `updated_at`, rather than walking
@@ -210,33 +220,25 @@ mod tests {
     #[test]
     fn prepare_adds_the_refresh_index_to_new_and_existing_databases() {
         let updated_since = crate::models::message::page_updated_since_sql(0);
-        let plan = |conn: &Connection| query_plan(conn, &updated_since, rusqlite::params![1, "2026-01-01 00:00:00"]);
-        let mut conn = Connection::open_in_memory().unwrap();
+        let uses_index = |conn: &Connection| {
+            let plan = query_plan(conn, &updated_since, rusqlite::params![1, "2026-01-01 00:00:00"], true);
+            (plan.contains("index_messages_on_room_id_and_updated_at") && plan.contains("(updated_at > "), plan)
+        };
+        let mut conn = Connection::open_scratch().unwrap();
         prepare(&mut conn, "production", &SystemClock).unwrap();
-        assert!(plan(&conn).contains("index_messages_on_room_id_and_updated_at (room_id=? AND updated_at>?)"), "{}", plan(&conn));
+        let (used, plan) = uses_index(&conn);
+        assert!(used, "{plan}");
 
         conn.execute_batch(r#"DROP INDEX "index_messages_on_room_id_and_updated_at""#).unwrap();
-        assert!(!plan(&conn).contains("index_messages_on_room_id_and_updated_at"));
+        assert!(!uses_index(&conn).0);
         assert_eq!(prepare(&mut conn, "production", &SystemClock).unwrap(), Prepared::UpToDate);
-        assert!(plan(&conn).contains("index_messages_on_room_id_and_updated_at (room_id=? AND updated_at>?)"), "{}", plan(&conn));
-
-        // After an ANALYZE of a database with large rooms (2M messages, ~200k a room), SQLite would
-        // rather walk (room_id, created_at) to skip the sort, unless the sort is on +created_at.
-        conn.execute_batch(
-            r#"ANALYZE;
-            INSERT INTO sqlite_stat1 VALUES
-              ('messages', 'index_messages_on_room_id', '2000000 200000'),
-              ('messages', 'index_messages_on_room_id_and_created_at', '2000000 200000 1'),
-              ('messages', 'index_messages_on_room_id_and_updated_at', '2000000 200000 1');
-            ANALYZE sqlite_schema;"#,
-        )
-        .unwrap();
-        assert!(plan(&conn).contains("index_messages_on_room_id_and_updated_at (room_id=? AND updated_at>?)"), "{}", plan(&conn));
+        let (used, plan) = uses_index(&conn);
+        assert!(used, "{plan}");
     }
 
     #[test]
     fn prepare_reports_pending_migrations() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_scratch().unwrap();
         prepare(&mut conn, "production", &SystemClock).unwrap();
         conn.execute("DELETE FROM schema_migrations WHERE version = '20251212154340'", []).unwrap();
         assert!(prepare(&mut conn, "production", &SystemClock).is_err());

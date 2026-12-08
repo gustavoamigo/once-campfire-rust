@@ -306,11 +306,11 @@ fn sql_value(value: &Value) -> rusqlite::types::Value {
 }
 
 /// A fresh database holding the reference's rows, and our channels over it.
-async fn start_rust(fixtures: &Fixtures, dir: &Path) -> Target {
+async fn start_rust(fixtures: &Fixtures, database: &rusqlite::ScratchDatabase) -> Target {
     let sink = Arc::new(CableSink::default());
     let clock: SharedClock = Arc::new(SystemClock);
     let env = campfire_db::Env { clock: clock.clone(), sink: sink.clone(), ..campfire_db::Env::default() };
-    let mut config = campfire_db::Config::new(dir.join("production.sqlite3"));
+    let mut config = campfire_db::Config::new(database.url());
     config.readers = 2;
     let db = Database::open(config, env).unwrap();
     let rows = fixtures.rows.clone();
@@ -321,6 +321,7 @@ async fn start_rust(fixtures: &Fixtures, dir: &Path) -> Target {
                 let sql = format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), vec!["?"; columns.len()].join(", "));
                 tx.conn().execute(&sql, rusqlite::params_from_iter(row.values().map(sql_value)))?;
             }
+            campfire_db::fixtures::reset_id_sequence(tx.conn(), table)?;
         }
         Ok(())
     })
@@ -384,8 +385,8 @@ async fn record_reference() {
 #[tokio::test]
 async fn replays_reference_frames() {
     let golden: Recording = serde_json::from_str(&std::fs::read_to_string(repo_root().join(GOLDEN)).unwrap()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let target = start_rust(&golden.fixtures, dir.path()).await;
+    let database = rusqlite::ScratchDatabase::create().unwrap();
+    let target = start_rust(&golden.fixtures, &database).await;
     let actual = sorted(&run_script(&target, Some(&golden.steps)).await);
     for (expected, actual) in sorted(&golden.steps).iter().zip(&actual) {
         assert_eq!(actual, expected, "step {:?}", expected.step);

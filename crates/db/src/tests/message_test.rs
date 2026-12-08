@@ -118,18 +118,20 @@ fn search_reachable_finds_the_newest_100_matches_oldest_first() {
     assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), ids[5..]);
 }
 
-/// The newest matches come off the full-text index in order, rather than every match being
-/// collected and sorted before the page is cut.
+/// The matches come off the full-text index (its GIN index over the English `tsvector`) rather
+/// than from reading every message's body.
 #[test]
-fn search_reachable_reads_matches_off_the_index_without_sorting_them() {
+fn search_reachable_reads_matches_off_the_full_text_index() {
     let t = TestDb::new();
     let plan = t.read(|c| {
-        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::models::message::search_reachable_sql()))?;
-        let rows = stmt.query_map(rusqlite::params![id("kevin"), "\"aardvark\""], |r| r.get::<_, String>(3))?;
+        c.execute_batch("SET enable_seqscan = off")?;
+        let mut stmt = c.prepare(&format!("EXPLAIN (COSTS OFF) {}", crate::models::message::search_reachable_sql()))?;
+        let rows = stmt.query_map(rusqlite::params![id("kevin"), "aardvark"], |r| r.get::<_, String>(0))?;
         let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        c.execute_batch("RESET enable_seqscan")?;
         Ok(rows.join("; "))
     });
-    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    assert!(plan.contains("index_message_search_index_on_body"), "{plan}");
 }
 
 #[test]

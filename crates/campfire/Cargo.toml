@@ -32,7 +32,7 @@ async-trait.workspace = true
 regex.workspace = true
 askama.workspace = true
 futures-util.workspace = true
-rusqlite = { workspace = true, features = ["backup"] }
+rusqlite.workspace = true
 tempfile.workspace = true
 rand.workspace = true
 hex.workspace = true

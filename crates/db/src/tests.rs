@@ -26,16 +26,16 @@ pub struct TestDb {
     pub db: Database,
     pub sink: RecordingSink,
     pub clock: Arc<TestClock>,
-    _dir: tempfile::TempDir,
+    _database: rusqlite::ScratchDatabase,
 }
 
 impl TestDb {
     pub fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let database = rusqlite::ScratchDatabase::create().unwrap();
         let sink = RecordingSink::new();
         let clock = Arc::new(TestClock::new());
         let env = Env { clock: clock.clone(), sink: Arc::new(sink.clone()), rich_text: Arc::new(BasicRichText), bcrypt_cost: 4 };
-        let mut config = Config::new(dir.path().join("test.sqlite3"));
+        let mut config = Config::new(database.url());
         config.readers = 2;
         config.environment = "test".into();
         let db = Database::open(config, env).unwrap();
@@ -44,7 +44,7 @@ impl TestDb {
             fixtures::load(tx.conn(), &fixtures::reference_dir(), &options)
         })
         .unwrap();
-        Self { db, sink, clock, _dir: dir }
+        Self { db, sink, clock, _database: database }
     }
 
     pub fn write<T: Send + 'static>(&self, f: impl FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static) -> T {

@@ -96,7 +96,9 @@ pub fn load(conn: &Connection, dir: &Path, options: &Options) -> Result<Loaded> 
     collect_yaml_files(dir, &mut files)?;
     files.sort();
 
-    conn.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+    // The foreign keys are DEFERRABLE (`schema.sql`) for this: rows can arrive before the rows
+    // they reference.
+    conn.execute_batch("SET CONSTRAINTS ALL DEFERRED")?;
     let mut erb = Erb::new(options);
     let mut loaded = Loaded::default();
     for file in &files {
@@ -123,6 +125,9 @@ pub fn load(conn: &Connection, dir: &Path, options: &Options) -> Result<Loaded> 
             };
             labels.insert(label, id);
             insert_row(conn, &table, &row)?;
+        }
+        if columns.iter().any(|c| c == "id") {
+            reset_id_sequence(conn, &table)?;
         }
     }
     Ok(loaded)
@@ -211,9 +216,18 @@ fn insert_row(conn: &Connection, table: &str, row: &BTreeMap<String, Value>) -> 
     Ok(())
 }
 
+/// `reset_pk_sequence!`, which Rails runs after loading fixtures: the next id the table hands out
+/// follows the largest fixture id.
+pub fn reset_id_sequence(conn: &Connection, table: &str) -> Result<()> {
+    conn.query_row(&format!(r#"SELECT setval(pg_get_serial_sequence('"{table}"', 'id'), max("id")) FROM "{table}""#), [], |_| Ok(()))?;
+    Ok(())
+}
+
 fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(&format!(r#"PRAGMA table_info("{table}")"#))?;
-    let columns = stmt.query_map([], |r| r.get::<_, String>("name"))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt = conn.prepare(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position",
+    )?;
+    let columns = stmt.query_map([table], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     if columns.is_empty() {
         return Err(Error::other(format!("no table {table}")));
     }

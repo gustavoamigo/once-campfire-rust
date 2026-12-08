@@ -66,7 +66,7 @@ pub mod users {
         }
         sql.push_str(r#" "users"."status" = 0"#);
         if let Some(query) = query {
-            sql.push_str(" AND (name like ?)");
+            sql.push_str(" AND (name ILIKE ? ESCAPE '')"); // SQLite's LIKE: see `User::active_filtered_by_ordered`
             values.push(Value::Text(format!("%{query}%")));
         }
         sql.push_str(" ORDER BY LOWER(name)");

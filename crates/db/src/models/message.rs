@@ -75,6 +75,19 @@ const SELECT_REACHABLE: &str = concat!(
     r#" FROM "messages" INNER JOIN "rooms" ON "messages"."room_id" = "rooms"."id" INNER JOIN "memberships" ON "rooms"."id" = "memberships"."room_id""#
 );
 
+/// The full-text match, given the terms from [`match_terms`]. `plainto_tsquery` requires every
+/// word and reads none as query syntax, as quoting each word for FTS5 did (Rails passes the words
+/// straight to `MATCH`, where `NOT`, `AND`, `OR` or `NEAR` in the wrong place is a syntax error, a
+/// 500). The `english` configuration stems with Porter2 where FTS5 used Porter, and also drops
+/// English stop words, so a search for only "the" finds nothing. The GIN index in `schema.sql`
+/// covers this expression.
+macro_rules! search_match {
+    () => {
+        "to_tsvector('english', idx.body) @@ plainto_tsquery('english', ?)"
+    };
+}
+const MATCHES: &str = search_match!();
+
 impl Message {
     pub fn find(conn: &Connection, id: i64) -> Result<Self> {
         Self::find_by_id(conn, id)?.or_not_found("Message")
@@ -210,7 +223,7 @@ impl Message {
 
     // Message::Searchable
 
-    /// `room.messages.search(query)`: FTS5 `MATCH`, in message order.
+    /// `room.messages.search(query)`: a full-text match (see `search_match!`), in message order.
     pub fn search_in_room(conn: &Connection, room_id: i64, query: &str) -> Result<Vec<Self>> {
         let query = match_terms(query);
         if query.is_empty() {
@@ -221,7 +234,9 @@ impl Message {
             concat!(
                 "SELECT ",
                 message_columns!(),
-                r#" FROM "messages" join message_search_index idx on messages.id = idx.rowid WHERE "messages"."room_id" = ? AND (idx.body match ?) ORDER BY "messages"."created_at" ASC"#
+                r#" FROM "messages" join message_search_index idx on messages.id = idx.rowid WHERE "messages"."room_id" = ? AND "#,
+                search_match!(),
+                r#" ORDER BY "messages"."created_at" ASC"#
             ),
             params![room_id, query],
             Self::from_row,
@@ -237,10 +252,10 @@ impl Message {
         if let Some(messages) = search_index_page(conn, user_id, &query)? {
             return Ok(messages);
         }
-        // A sparse membership set can miss most global matches. Let SQLite choose the
+        // A sparse membership set can miss most global matches. Let the planner choose the
         // room-first plan instead of scanning the remaining inaccessible history.
         let sql = format!(
-            r#"{SELECT_REACHABLE} join message_search_index idx on messages.id = idx.rowid WHERE "memberships"."user_id" = ? AND (idx.body match ?) ORDER BY "messages"."id" DESC LIMIT 100"#
+            r#"{SELECT_REACHABLE} join message_search_index idx on messages.id = idx.rowid WHERE "memberships"."user_id" = ? AND {MATCHES} ORDER BY "messages"."id" DESC LIMIT 100"#
         );
         Ok(reversed(query_all(conn, &sql, params![user_id, query], Self::from_row)?))
     }
@@ -357,13 +372,13 @@ impl Message {
 
     fn create_in_index(&self, tx: &Tx<'_>) -> Result<()> {
         let body = self.plain_text_body(tx.conn(), tx.rich_text())?;
-        tx.conn().execute_cached("insert into message_search_index(rowid, body) values (?, ?)", params![self.id, body])?;
+        tx.conn().execute_cached("insert into message_search_index(rowid, body) values (?, ?)", params![self.id, search_text(&body)])?;
         Ok(())
     }
 
     fn update_in_index(&self, tx: &Tx<'_>) -> Result<()> {
         let body = self.plain_text_body(tx.conn(), tx.rich_text())?;
-        tx.conn().execute_cached("update message_search_index set body = ? where rowid = ?", params![body, self.id])?;
+        tx.conn().execute_cached("update message_search_index set body = ? where rowid = ?", params![search_text(&body), self.id])?;
         Ok(())
     }
 
@@ -472,16 +487,16 @@ fn remove_from_index(tx: &Tx<'_>, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// [`Message::search_reachable`]'s query: the user's id, then the `MATCH` terms. Ordered by the
-/// index's rowid, which is the message id, so SQLite walks the matches newest first and stops at
-/// the page; ordering by `created_at` collected and sorted every match first. Ids follow
+/// [`Message::search_reachable`]'s query: the user's id, then the search terms. Ordered by the
+/// index's rowid, which is the message id, so the matches come newest first and the probe stops
+/// at its limit; ordering by `created_at` would collect and sort every match first. Ids follow
 /// `created_at`: messages are only inserted by [`Message::create`], on the one writer thread,
 /// stamped inside their transaction.
 const SEARCH_PROBE_LIMIT: usize = 1000;
 
 pub(crate) fn search_reachable_sql() -> String {
     format!(
-        "SELECT {}, memberships.user_id IS NOT NULL AS reachable FROM messages INNER JOIN rooms ON messages.room_id = rooms.id LEFT JOIN memberships ON rooms.id = memberships.room_id AND memberships.user_id = ? JOIN message_search_index idx ON messages.id = idx.rowid WHERE idx.body MATCH ? ORDER BY idx.rowid DESC LIMIT {SEARCH_PROBE_LIMIT}",
+        "SELECT {}, memberships.user_id IS NOT NULL AS reachable FROM messages INNER JOIN rooms ON messages.room_id = rooms.id LEFT JOIN memberships ON rooms.id = memberships.room_id AND memberships.user_id = ? JOIN message_search_index idx ON messages.id = idx.rowid WHERE {MATCHES} ORDER BY idx.rowid DESC LIMIT {SEARCH_PROBE_LIMIT}",
         message_columns!()
     )
 }
@@ -505,12 +520,12 @@ fn search_index_page(conn: &Connection, user_id: i64, query: &str) -> Result<Opt
 }
 
 /// [`Message::page_updated_since`]'s query, leaving out `excluding` ids: the room's id, those ids,
-/// then the time. Sorting on `+created_at`, which no index covers, has SQLite find the messages
-/// updated since through `(room_id, updated_at)` and sort just those, instead of walking the whole
-/// room by `(room_id, created_at)` looking for them.
+/// then the time. `(room_id, updated_at)` finds the few messages updated since, which are then
+/// sorted, rather than the whole room being walked by `(room_id, created_at)` looking for them;
+/// PostgreSQL's statistics make that choice, where SQLite needed `+created_at` to make it.
 pub(crate) fn page_updated_since_sql(excluding: usize) -> String {
     let without = if excluding == 0 { String::new() } else { format!(r#" AND "messages"."id" NOT IN ({})"#, placeholders(excluding)) };
-    format!(r#"{SELECT_IN_ROOM}{without} AND (updated_at > ?) ORDER BY +"messages"."created_at" DESC LIMIT {PAGE_SIZE}"#)
+    format!(r#"{SELECT_IN_ROOM}{without} AND (updated_at > ?) ORDER BY "messages"."created_at" DESC LIMIT {PAGE_SIZE}"#)
 }
 
 fn reversed<T>(mut rows: Vec<T>) -> Vec<T> {
@@ -518,15 +533,16 @@ fn reversed<T>(mut rows: Vec<T>) -> Vec<T> {
     rows
 }
 
-/// Each word of a search as an FTS5 string, so every word must appear and none is read as query
-/// syntax. Rails passes the words straight to `MATCH`, where `NOT`, `AND`, `OR` or `NEAR` in the
-/// wrong place is a syntax error (a 500).
-/// NULs separate words too: SQLite would end the query string at one.
+/// A search's words, as [`search_text`] splits them.
 fn match_terms(query: &str) -> String {
-    query
-        .split(|c: char| c.is_whitespace() || c == '\0')
-        .filter(|word| !word.is_empty())
-        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ")
+    search_text(query)
+}
+
+/// `text`'s words, separated by single spaces, which is what `message_search_index.body` holds.
+/// FTS5's tokenizer took every run of letters and digits as a word and everything else as a
+/// separator; PostgreSQL's parser keeps `moon.jpg`, `example.com` or `a@b.c` whole as file, host
+/// or email tokens, which a search for `moon` would then miss. Splitting here, before either the
+/// index or the query sees the text, keeps FTS5's words.
+fn search_text(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }

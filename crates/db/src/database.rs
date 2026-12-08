@@ -1,7 +1,6 @@
 //! One writer thread that owns the write connection and takes a bounded queue of work, plus
 //! reader threads that take reads from one queue, each with a free reader connection. Each write
-//! runs in `BEGIN IMMEDIATE` (`default_transaction_mode: immediate` in
-//! `reference/config/database.yml`), then its after-commit work runs in order, outside the
+//! runs in one transaction, then its after-commit work runs in order, outside the
 //! transaction, the way Active Record runs `after_commit` callbacks.
 //!
 //! Reads run on their own threads rather than tokio's blocking pool, where a read that found
@@ -15,32 +14,16 @@
 //! A read that finds a connection free, with no read queued ahead of it, skips the queue and runs
 //! on the calling task's thread instead (see [`Database::read`]).
 //!
-//! WAL checkpoints run on a checkpointer thread with a connection of its own, not on the writer.
-//! Rails keeps SQLite's auto-checkpoint: once a commit leaves the WAL at 1,000 pages or more,
-//! that commit checkpoints (PASSIVE) before returning, fsyncing the WAL and then the database
-//! (with the WAL header's fsync when the next write restarts the WAL, ~12 ms here, every ~64
-//! message posts), and every write queued behind it waits. Here the writer's commits only note
-//! the WAL's size, and every 1,000 pages it grows wake the checkpointer, which runs the same
-//! PASSIVE checkpoint while writes carry on appending to the WAL.
-//!
-//! Durability is the same as Rails': `journal_mode=wal` with `synchronous=normal`, so a commit
-//! doesn't fsync, and what was committed since the WAL was last synced can be lost to a power
-//! failure (never to a crash of the process); every checkpoint syncs the WAL, and one runs for
-//! every 1,000 pages written, as in Rails.
-//!
-//! The trade-off is WAL size. SQLite only restarts the WAL from its beginning once a checkpoint
-//! has caught up with it entirely, which a background checkpoint never does while writes keep
-//! coming. So the WAL grows past 1,000 pages under sustained writes (it restarts in the first
-//! lull), and at [`WAL_LIMIT_PAGES`] (~40 MB) the writer checkpoints it itself with RESTART,
-//! stalling writes as Rails' commits do, but once per 10,000 pages instead of per 1,000.
+//! Connections are PostgreSQL sessions (`Config::url`). One writer still serializes every write, as
+//! SQLite's single write lock did, so writes never conflict with each other and the after-commit
+//! order stays the order writes were queued in. Durability is PostgreSQL's: a commit returns once
+//! its WAL record is flushed (`synchronous_commit` as the server sets it).
 
-use std::cell::Cell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 
 use rails_compat::clock::SharedClock;
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{Error, Result};
@@ -135,7 +118,7 @@ impl<'c> Tx<'c> {
     }
 }
 
-/// Runs `f` in `BEGIN IMMEDIATE`, commits, then runs the after-commit queue. An error from
+/// Runs `f` in a transaction, commits, then runs the after-commit queue. An error from
 /// `f`, a panic in it, or a failed commit rolls back and discards the queue. An error from an
 /// after-commit hook is returned after the rest of the queue has run (Rails raises it from the
 /// save that committed).
@@ -168,7 +151,8 @@ pub fn run_write<T>(conn: &Connection, env: &Env, f: impl FnOnce(&mut Tx<'_>) ->
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub path: PathBuf,
+    /// The database, as a libpq-style connection string or URL.
+    pub url: String,
     pub readers: usize,
     /// Bound on queued writes; senders wait when it's full.
     pub write_queue: usize,
@@ -179,8 +163,8 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), readers: 8, write_queue: 256, prepare: true, environment: "production".into() }
+    pub fn new(url: impl Into<String>) -> Self {
+        Self { url: url.into(), readers: 8, write_queue: 256, prepare: true, environment: "production".into() }
     }
 }
 
@@ -195,18 +179,15 @@ pub struct Database {
     /// [`Database::read_blocking`]'s connection, opened on first use.
     blocking_reader: Arc<Mutex<Option<Connection>>>,
     env: Env,
-    path: PathBuf,
+    url: String,
 }
 
 impl Database {
     pub fn open(config: Config, env: Env) -> Result<Self> {
-        let mut conn = open_connection(&config.path, false)?;
+        let mut conn = open_connection(&config.url, false)?;
         if config.prepare {
             schema::prepare(&mut conn, &config.environment, &*env.clock)?;
         }
-        let mut checkpoints = Checkpoints::spawn(&config.path)?;
-        // In place of the auto-checkpoint, which is itself a WAL hook (`sqlite3_wal_autocheckpoint`).
-        conn.wal_hook(Some(note_wal_size));
 
         let (sender, mut receiver) = mpsc::channel::<Job>(config.write_queue.max(1));
         let writer_env = env.clone();
@@ -216,34 +197,30 @@ impl Database {
                 while let Some(job) = receiver.blocking_recv() {
                     // A panicking write must not take the writer down with it. `run_write`'s
                     // transaction rolls back as the panic unwinds; the rollback here is a
-                    // backstop for a job that panics some other way.
+                    // backstop for a job that panics some other way (outside a transaction it
+                    // only draws a warning from the server).
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&conn, &writer_env)));
-                    if outcome.is_err() && !conn.is_autocommit() {
-                        let _ = conn.execute_batch("ROLLBACK TRANSACTION");
-                    }
-                    match WAL_PAGES.replace(0) {
-                        0 => {}
-                        pages if pages >= WAL_LIMIT_PAGES => restart_wal(&conn, &checkpoints),
-                        pages => checkpoints.wal_grew_to(pages),
+                    if outcome.is_err() {
+                        let _ = conn.execute_batch("ROLLBACK");
                     }
                 }
             })
             .map_err(Error::other)?;
 
-        let readers = Readers::start(&config.path, config.readers.max(1))?;
+        let readers = Readers::start(&config.url, config.readers.max(1))?;
 
-        Ok(Self { writer: sender, readers: Arc::new(readers), blocking_reader: Arc::default(), env, path: config.path })
+        Ok(Self { writer: sender, readers: Arc::new(readers), blocking_reader: Arc::default(), env, url: config.url })
     }
 
     pub fn env(&self) -> &Env {
         &self.env
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn url(&self) -> &str {
+        &self.url
     }
 
-    /// Runs `f` as one immediate transaction on the writer thread.
+    /// Runs `f` as one transaction on the writer thread.
     pub async fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -322,10 +299,10 @@ impl Database {
         let mut kept = match self.blocking_reader.try_lock() {
             Ok(kept) => kept,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return f(&open_connection(&self.path, true)?),
+            Err(TryLockError::WouldBlock) => return f(&open_connection(&self.url, true)?),
         };
         if kept.is_none() {
-            *kept = Some(open_connection(&self.path, true)?);
+            *kept = Some(open_connection(&self.url, true)?);
         }
         f(kept.as_ref().expect("opened"))
     }
@@ -334,93 +311,13 @@ impl Database {
 /// Prepared statements each connection keeps.
 const STATEMENT_CACHE_CAPACITY: usize = 256;
 
-/// SQLite's default `wal_autocheckpoint`, which Rails keeps: a checkpoint per 1,000 WAL pages.
-const AUTOCHECKPOINT_PAGES: i32 = 1000;
-
-/// The WAL size at which the writer checkpoints and restarts the WAL itself, because writes never
-/// paused long enough for a background checkpoint to catch up. Below `journal_size_limit`.
-const WAL_LIMIT_PAGES: i32 = 10_000;
-
-thread_local! {
-    /// The WAL's size in pages after the writer thread's latest commit.
-    static WAL_PAGES: Cell<i32> = const { Cell::new(0) };
-}
-
-/// The writer connection's WAL hook: runs on the writer thread after each commit.
-fn note_wal_size(_: &rusqlite::hooks::Wal, pages: std::os::raw::c_int) -> rusqlite::Result<()> {
-    WAL_PAGES.set(pages);
-    Ok(())
-}
-
-/// The writer's side of the checkpointer thread, which runs a PASSIVE checkpoint on its own
-/// connection each time it's woken. It stops with the writer (the sender's owner).
-struct Checkpoints {
-    wake: std::sync::mpsc::SyncSender<()>,
-    /// Held while the checkpointer runs, so the writer's RESTART waits for it rather than being
-    /// refused (SQLite runs one checkpoint at a time) and letting the WAL grow past its limit.
-    running: Arc<Mutex<()>>,
-    /// The WAL's size in pages when the checkpointer was last woken.
-    woken_at: i32,
-}
-
-impl Checkpoints {
-    fn spawn(path: &Path) -> Result<Self> {
-        let conn = open_connection(path, false)?;
-        let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
-        let running = Arc::new(Mutex::new(()));
-        let checkpointer_running = running.clone();
-        std::thread::Builder::new()
-            .name("campfire-db-checkpointer".into())
-            .spawn(move || {
-                while woken.recv().is_ok() {
-                    let _running = checkpointer_running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    checkpoint(&conn, "PASSIVE");
-                }
-            })
-            .map_err(Error::other)?;
-        Ok(Self { wake, running, woken_at: 0 })
-    }
-
-    /// Wakes the checkpointer for every [`AUTOCHECKPOINT_PAGES`] the WAL grows.
-    fn wal_grew_to(&mut self, pages: i32) {
-        if pages < self.woken_at {
-            self.woken_at = 0; // the WAL restarted
-        }
-        // While a checkpoint is still due (the channel is full), the next commit tries again.
-        if pages - self.woken_at >= AUTOCHECKPOINT_PAGES && self.wake.try_send(()).is_ok() {
-            self.woken_at = pages;
-        }
-    }
-}
-
-/// A RESTART checkpoint on the writer connection, between writes: it copies what the
-/// checkpointer hasn't, and waits for readers so that the next write restarts the WAL. It waits
-/// for a running PASSIVE checkpoint first, which would otherwise make SQLite refuse it.
-fn restart_wal(conn: &Connection, checkpoints: &Checkpoints) {
-    let _running = checkpoints.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    checkpoint(conn, "RESTART");
-}
-
-/// `PRAGMA wal_checkpoint`, which reports a checkpoint it couldn't finish (another checkpoint
-/// running, or readers still on old frames past the busy timeout) in its `busy` column, not as an
-/// error.
-fn checkpoint(conn: &Connection, mode: &str) {
-    match conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |row| row.get::<_, i64>(0)) {
-        Ok(0) => {}
-        Ok(_) => tracing::warn!(mode, "WAL checkpoint couldn't finish"),
-        Err(error) => tracing::warn!(%error, mode, "WAL checkpoint failed"),
-    }
-}
-
-fn open_connection(path: &Path, reader: bool) -> Result<Connection> {
-    let flags =
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-    let conn = Connection::open_with_flags(path, flags)?;
-    // rusqlite's default of 16 is fewer statements than a page like the room show runs.
+fn open_connection(url: &str, reader: bool) -> Result<Connection> {
+    let conn = Connection::connect(url)?;
+    // A page like the room show runs more statements than rusqlite's default of 16.
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     schema::configure_connection(&conn)?;
     if reader {
-        conn.pragma_update(None, "query_only", true)?;
+        conn.execute_batch("SET default_transaction_read_only = on")?;
     }
     Ok(conn)
 }
@@ -432,12 +329,12 @@ struct Readers {
 }
 
 impl Readers {
-    fn start(path: &Path, count: usize) -> Result<Self> {
+    fn start(url: &str, count: usize) -> Result<Self> {
         // Built first, so that a connection failing to open drops it, which stops the threads
         // started before.
         let readers = Self { queue: Arc::default() };
         for _ in 0..count {
-            readers.queue.lock().connections.push(open_connection(path, true)?);
+            readers.queue.lock().connections.push(open_connection(url, true)?);
             let queue = readers.queue.clone();
             std::thread::Builder::new()
                 .name("campfire-db-reader".into())
@@ -542,10 +439,6 @@ mod tests {
 
     use super::*;
 
-    fn main_file_len(path: &Path) -> u64 {
-        std::fs::metadata(path).unwrap().len()
-    }
-
     #[test]
     fn now_is_truncated_to_microseconds() {
         let at = jiff::Timestamp::new(1_700_000_000, 123_456_999).unwrap();
@@ -555,7 +448,7 @@ mod tests {
 
     #[test]
     fn a_panicking_blocking_read_leaves_its_connection_usable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 1);
         for _ in 0..3 {
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -569,7 +462,7 @@ mod tests {
     /// A `read_blocking` inside another opens a connection rather than waiting for its caller's.
     #[test]
     fn blocking_reads_nest() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 1);
         let (done, nested) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -583,8 +476,8 @@ mod tests {
         Ok(conn.query_row("SELECT 1", [], |r| r.get(0))?)
     }
 
-    fn open_with_readers(dir: &tempfile::TempDir, readers: usize) -> Database {
-        let mut config = Config::new(dir.path().join("test.sqlite3"));
+    fn open_with_readers(dir: &rusqlite::ScratchDatabase, readers: usize) -> Database {
+        let mut config = Config::new(dir.url());
         config.readers = readers;
         Database::open(config, Env::default()).unwrap()
     }
@@ -653,7 +546,7 @@ mod tests {
         const READERS: usize = 2;
         let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
         runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = rusqlite::ScratchDatabase::create().unwrap();
             let db = open_with_readers(&dir, READERS);
             let (releases, holders) = hold_every_reader(&db, READERS).await;
 
@@ -684,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_run_in_the_order_they_were_queued() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 1);
         let (releases, holders) = hold_every_reader(&db, 1).await;
 
@@ -713,7 +606,7 @@ mod tests {
     /// not lose the broadcast.
     #[tokio::test]
     async fn a_read_given_up_while_it_waits_still_runs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 1);
         let (releases, holders) = hold_every_reader(&db, 1).await;
 
@@ -732,7 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_read_fails_and_leaves_its_reader_running() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 1);
         for _ in 0..3 {
             assert!(within("the panicking read failed", db.read(|_| -> Result<()> { panic!("a bug in a read") })).await.is_err());
@@ -745,7 +638,7 @@ mod tests {
     /// No readers configured still starts one.
     #[tokio::test]
     async fn zero_configured_readers_still_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 0);
         assert_eq!(within("the read", db.read(select_one)).await.unwrap(), 1);
     }
@@ -753,7 +646,7 @@ mod tests {
     /// Each reader thread holds the queue, so the queue going means they've all stopped.
     #[test]
     fn the_reader_threads_stop_with_the_last_handle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 3);
         let other = db.clone();
         let queue = Arc::downgrade(&db.readers.queue);
@@ -769,7 +662,7 @@ mod tests {
 
     #[test]
     fn a_panicking_write_rolls_back() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = Connection::open_scratch().unwrap();
         conn.execute_batch("CREATE TABLE things (id INTEGER)").unwrap();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_write(&conn, &Env::default(), |tx| -> Result<()> {
@@ -778,14 +671,13 @@ mod tests {
             })
         }));
         assert!(panicked.is_err());
-        assert!(conn.is_autocommit(), "the transaction was left open");
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM things", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]
     fn a_panicking_write_leaves_the_writer_usable() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::new(dir.path().join("test.sqlite3"));
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
+        let mut config = Config::new(dir.url());
         config.readers = 1;
         let db = Database::open(config, Env::default()).unwrap();
         db.write_blocking(|tx| Ok(tx.conn().execute_batch("CREATE TABLE things (id INTEGER)")?)).unwrap();
@@ -797,13 +689,14 @@ mod tests {
         assert!(matches!(panicked, Err(Error::WriterGone)), "{panicked:?}");
 
         db.write_blocking(|tx| Ok(tx.conn().execute("INSERT INTO things VALUES (2)", [])?)).unwrap();
-        let ids = db.read_blocking(|conn| Ok(conn.query_row("SELECT group_concat(id) FROM things", [], |r| r.get::<_, String>(0))?));
+        let ids =
+            db.read_blocking(|conn| Ok(conn.query_row("SELECT string_agg(id::text, ',') FROM things", [], |r| r.get::<_, String>(0))?));
         assert_eq!(ids.unwrap(), "2");
     }
 
     #[tokio::test]
     async fn a_read_runs_on_the_calling_thread_while_a_reader_is_free() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 1);
         let caller = std::thread::current().id();
         assert_eq!(db.read(|_| Ok(std::thread::current().id())).await.unwrap(), caller);
@@ -815,7 +708,7 @@ mod tests {
     #[test]
     fn queued_reads_get_a_free_connection_first() {
         let queue = ReadQueue::default();
-        queue.give_back(Connection::open_in_memory().unwrap());
+        queue.give_back(Connection::open_scratch().unwrap());
         queue.push(Box::new(|_| {}));
         assert!(queue.take_connection().is_none());
         let (_, conn) = queue.next(None).expect("the queued read, with the connection");
@@ -826,7 +719,7 @@ mod tests {
     /// A read queued while the only connection is in use on the calling thread gets it back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_waits_for_a_connection_in_use_on_the_calling_thread() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rusqlite::ScratchDatabase::create().unwrap();
         let db = open_with_readers(&dir, 1);
         let (release, released) = std::sync::mpsc::channel::<()>();
         let (started, starting) = oneshot::channel();
@@ -850,63 +743,5 @@ mod tests {
         drop(release);
         within("the inline read finished", holder).await.unwrap().unwrap();
         assert_eq!(within("the queued read ran", waiting).await.unwrap().unwrap(), 1);
-    }
-
-    /// Commits never checkpoint on the writer: the WAL reaching the auto-checkpoint threshold
-    /// wakes the checkpointer, which copies it into the database file on its own.
-    #[test]
-    fn the_checkpointer_copies_the_wal_into_the_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.sqlite3");
-        let mut config = Config::new(&path);
-        config.readers = 1;
-        let db = Database::open(config, Env::default()).unwrap();
-        db.write_blocking(|tx| Ok(tx.conn().execute_batch("CREATE TABLE filler (data BLOB)")?)).unwrap();
-        let before = main_file_len(&path);
-
-        // ~1,200 pages of 4 KiB, over a few commits.
-        for _ in 0..6 {
-            db.write_blocking(|tx| {
-                Ok(tx.conn().execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO filler SELECT randomblob(3900) FROM n")?)
-            })
-            .unwrap();
-        }
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while main_file_len(&path) < before + 1000 * 4096 {
-            assert!(std::time::Instant::now() < deadline, "the WAL was never checkpointed");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-
-    /// Before 3.51.3, a checkpoint that starts just as another connection's commit restarts the
-    /// WAL can leave that commit out of the database (https://sqlite.org/wal.html#walresetbug).
-    /// The checkpointer and the writer are two such connections, on separate threads.
-    #[test]
-    fn the_bundled_sqlite_has_the_wal_reset_fix() {
-        assert!(rusqlite::version_number() >= 3_051_003, "SQLite {}", rusqlite::version());
-    }
-
-    /// Writes that never pause still get the WAL restarted, at WAL_LIMIT_PAGES.
-    #[test]
-    fn the_wal_stays_bounded_under_sustained_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.sqlite3");
-        let mut config = Config::new(&path);
-        config.readers = 1;
-        let db = Database::open(config, Env::default()).unwrap();
-        db.write_blocking(|tx| Ok(tx.conn().execute_batch("CREATE TABLE filler (data BLOB)")?)).unwrap();
-
-        // ~25,000 pages, 500 per commit.
-        for _ in 0..50 {
-            db.write_blocking(|tx| {
-                Ok(tx.conn().execute_batch(
-                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO filler SELECT randomblob(3900) FROM n",
-                )?)
-            })
-            .unwrap();
-        }
-        let wal = std::fs::metadata(path.with_extension("sqlite3-wal")).unwrap().len();
-        assert!(wal < (WAL_LIMIT_PAGES as u64 + 1000) * 4200, "WAL of {wal} bytes");
     }
 }

@@ -11,7 +11,9 @@
 //!   `https://` and the first `TLS_DOMAIN`, or the project's URL without one.
 //! - `DISABLE_SSL`: `config/environments/production.rb` (`assume_ssl`/`force_ssl` unless present).
 //! - `APP_VERSION`, `GIT_REVISION`: `config/initializers/version.rb` (`X-Version`, `X-Rev`).
-//! - `RAILS_ENV`: names the database file (`storage/db/<env>.sqlite3`, `config/database.yml`).
+//! - `RAILS_ENV`: names the database (`campfire_<env>`, as Rails names a PostgreSQL database).
+//! - `DATABASE_URL`: the PostgreSQL database, a libpq connection string or URL (Rails reads the
+//!   same variable). Without it, `host=localhost dbname=campfire_<env>`.
 //! - `RAILS_MAX_THREADS`: `config/database.yml` pool size, used for the number of reader threads,
 //!   each with a reader connection of its own (`campfire_db::Database`).
 //! - `JOB_CONCURRENCY`: Resque worker count (`config/puma.rb`), used for job concurrency.
@@ -29,8 +31,8 @@
 //! - `CAMPFIRE_RESPONSE_CACHE_MB`: completed authenticated room, messages, sidebar and search
 //!   responses, bounded to 64 MB by default; zero disables this store.
 //!
-//! Storage paths mirror `Rails.root.join("storage")`: the database under `db/`, blobs under
-//! `files/` (`config/storage.yml`), backups under `backups/` (`script/admin/prepare-backup`).
+//! Storage paths mirror `Rails.root.join("storage")`: blobs under `files/` (`config/storage.yml`),
+//! backups under `backups/` (`script/admin/prepare-backup`).
 
 use std::path::PathBuf;
 
@@ -50,6 +52,8 @@ pub struct Config {
     /// `Rails.application.config.git_revision`
     pub git_revision: Option<String>,
     pub environment: String,
+    /// `DATABASE_URL`, or the default (see the module docs).
+    pub database_url: String,
     pub storage: StoragePaths,
     pub db_readers: usize,
     pub job_concurrency: usize,
@@ -62,31 +66,29 @@ pub struct Config {
 
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
-    /// `storage/db/<env>.sqlite3`
-    pub database: PathBuf,
     /// The `local` Disk service root, `storage/files`.
     pub files: PathBuf,
     /// `storage/backups`
     pub backups: PathBuf,
+    /// The backup's file name, `<env>.dump`.
+    backup_name: String,
 }
 
 impl StoragePaths {
     pub fn new(root: impl Into<PathBuf>, environment: &str) -> Self {
         let root = root.into();
-        Self { database: root.join("db").join(format!("{environment}.sqlite3")), files: root.join("files"), backups: root.join("backups") }
+        Self { files: root.join("files"), backups: root.join("backups"), backup_name: format!("{environment}.dump") }
     }
 
-    /// `config/initializers/storage_paths.rb`: `storage/{db,files}` exist after boot.
+    /// `config/initializers/storage_paths.rb`: `storage/files` exists after boot.
     pub fn create_dirs(&self) -> std::io::Result<()> {
-        if let Some(db_dir) = self.database.parent() {
-            std::fs::create_dir_all(db_dir)?;
-        }
         std::fs::create_dir_all(&self.files)
     }
 
-    /// Where `prepare-backup` writes the snapshot: `storage/backups/<database file name>`.
+    /// Where `prepare-backup` writes the snapshot: `storage/backups/<env>.dump`, a `pg_dump`
+    /// archive.
     pub fn backup_file(&self) -> PathBuf {
-        self.backups.join(self.database.file_name().unwrap_or_else(|| "production.sqlite3".as_ref()))
+        self.backups.join(&self.backup_name)
     }
 }
 
@@ -108,9 +110,7 @@ impl Config {
 
         let storage_root = present("CAMPFIRE_STORAGE_PATH").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("storage"));
         let mut storage = StoragePaths::new(storage_root, &environment);
-        if let Some(database) = present("CAMPFIRE_DATABASE_PATH") {
-            storage.database = database.into();
-        }
+        let database_url = present("DATABASE_URL").unwrap_or_else(|| format!("host=localhost dbname=campfire_{environment}"));
         if let Some(files) = present("CAMPFIRE_FILES_PATH") {
             storage.files = files.into();
         }
@@ -134,6 +134,7 @@ impl Config {
             app_version: present("APP_VERSION").or_else(|| present("GIT_REVISION")).unwrap_or_else(|| "0".into()),
             git_revision: get("GIT_REVISION"),
             environment,
+            database_url,
             storage,
             db_readers: number("RAILS_MAX_THREADS", 5)?.max(1),
             job_concurrency: number("JOB_CONCURRENCY", 2)?.max(1),
@@ -180,9 +181,9 @@ mod tests {
         assert!(!config.disable_ssl);
         assert_eq!(config.app_version, "0");
         assert_eq!(config.git_revision, None);
-        assert_eq!(config.storage.database, PathBuf::from("storage/db/production.sqlite3"));
+        assert_eq!(config.database_url, "host=localhost dbname=campfire_production");
         assert_eq!(config.storage.files, PathBuf::from("storage/files"));
-        assert_eq!(config.storage.backup_file(), PathBuf::from("storage/backups/production.sqlite3"));
+        assert_eq!(config.storage.backup_file(), PathBuf::from("storage/backups/production.dump"));
         assert_eq!(config.fragment_cache_bytes, 32 * 1024 * 1024);
         assert_eq!(config.response_cache_bytes, 64 * 1024 * 1024);
     }
@@ -233,10 +234,15 @@ mod tests {
 
     #[test]
     fn storage_overrides() {
-        let config =
-            config(&[("SECRET_KEY_BASE", "abc"), ("CAMPFIRE_STORAGE_PATH", "/rails/storage"), ("CAMPFIRE_FILES_PATH", "/seed/storage")])
-                .unwrap();
-        assert_eq!(config.storage.database, PathBuf::from("/rails/storage/db/production.sqlite3"));
+        let config = config(&[
+            ("SECRET_KEY_BASE", "abc"),
+            ("CAMPFIRE_STORAGE_PATH", "/rails/storage"),
+            ("CAMPFIRE_FILES_PATH", "/seed/storage"),
+            ("DATABASE_URL", "postgres://campfire@db/campfire"),
+        ])
+        .unwrap();
+        assert_eq!(config.database_url, "postgres://campfire@db/campfire");
         assert_eq!(config.storage.files, PathBuf::from("/seed/storage"));
+        assert_eq!(config.storage.backup_file(), PathBuf::from("/rails/storage/backups/production.dump"));
     }
 }

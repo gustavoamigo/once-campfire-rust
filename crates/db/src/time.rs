@@ -1,19 +1,20 @@
-//! Rails' SQLite datetime encoding.
+//! Rails' datetime encoding.
 //!
 //! Rails writes `datetime(6)` columns as UTC text, `"%Y-%m-%d %H:%M:%S"` followed by
 //! `".%06d"` microseconds only when the microseconds are non-zero
 //! (`ActiveRecord::ConnectionAdapters::Quoting#quoted_date`). Values are truncated, not
 //! rounded, to microseconds on assignment (`ActiveModel::Type::Helpers::TimeValue`).
-//! `insert_all` instead lets SQLite stamp rows with `STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')`,
-//! which has millisecond precision; see [`SQLITE_NOW`].
+//! PostgreSQL's `timestamp(6)` columns take that text as it is, and `campfire_pg` reads them back
+//! in the same form. `insert_all` instead lets the database stamp rows; see [`DB_NOW`].
 
 use std::fmt;
 
 use jiff::{SignedDuration, Timestamp as JiffTimestamp};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 
-/// The timestamp expression Rails' `insert_all` uses on SQLite for `created_at`/`updated_at`.
-pub const SQLITE_NOW: &str = "STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')";
+/// The timestamp expression Rails' `insert_all` uses on PostgreSQL for `created_at`/`updated_at`:
+/// the transaction's start, in UTC since the session's time zone is UTC.
+pub const DB_NOW: &str = "CURRENT_TIMESTAMP";
 
 /// A UTC instant with microsecond precision, stored the way Active Record stores it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

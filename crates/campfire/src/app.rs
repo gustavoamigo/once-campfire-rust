@@ -148,7 +148,7 @@ pub async fn boot(config: Config) -> anyhow::Result<Booted> {
     kit_config.error_pages = error_pages();
 
     let fragment_cache = FragmentCache::new(config.fragment_cache_bytes);
-    let response_cache = crate::response_cache::Store::open(db.path(), config.response_cache_bytes)?;
+    let response_cache = crate::response_cache::Store::open(db.url(), config.response_cache_bytes)?;
     let web_push = crate::integrations::web_push_pool(&config, &db);
     let app = Arc::new(AppState {
         config,
@@ -175,7 +175,7 @@ pub async fn boot(config: Config) -> anyhow::Result<Booted> {
 }
 
 async fn open_database(config: &Config, clock: SharedClock, jobs: jobs::Jobs, rich_text: Arc<AppRichText>) -> anyhow::Result<Database> {
-    let mut db_config = campfire_db::Config::new(&config.storage.database);
+    let mut db_config = campfire_db::Config::new(config.database_url.clone());
     db_config.readers = config.db_readers;
     db_config.environment = config.environment.clone();
     let env = campfire_db::Env { clock, sink: Arc::new(jobs), rich_text, bcrypt_cost: rails_compat::password::COST };
@@ -330,8 +330,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `script/admin/prepare-backup`: `SQLite3::Backup` of the live database, all pages in one step,
-/// into `storage/backups/<database file name>`.
+/// `script/admin/prepare-backup`: a `pg_dump` of the live database (one consistent snapshot, in
+/// its custom format, for `pg_restore`) into `storage/backups/<env>.dump`.
 pub fn backup(config: &Config) -> anyhow::Result<()> {
     let destination = config.storage.backup_file();
     if let Some(dir) = destination.parent() {
@@ -341,31 +341,19 @@ pub fn backup(config: &Config) -> anyhow::Result<()> {
     // interrupted or concurrent backup never leaves a torn file where ONCE (and `post-restore`)
     // expect the last good one. A failed one's file is deleted when `partial` drops.
     let dir = destination.parent().unwrap_or(std::path::Path::new("."));
-    let partial = tempfile::Builder::new().prefix(".backup-").suffix(".sqlite3").tempfile_in(dir)?;
-    copy_database(&config.storage.database, partial.path())?;
+    let partial = tempfile::Builder::new().prefix(".backup-").suffix(".dump").tempfile_in(dir)?;
+    dump_database(&config.database_url, partial.path())?;
     partial.persist(&destination)?;
     tracing::info!(path = %destination.display(), "backup written");
     Ok(())
 }
 
-/// SQLite's online backup of the live database at `source` into a new file at `target`.
-fn copy_database(source: &std::path::Path, target: &std::path::Path) -> anyhow::Result<()> {
-    let source = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    source.busy_timeout(Duration::from_secs(5))?;
-    let mut target = rusqlite::Connection::open(target)?;
-    let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
-    // `backup.step(-1)`: every page in one step; a busy or locked source is retried.
-    let mut attempts = 0;
-    loop {
-        match backup.step(-1)? {
-            rusqlite::backup::StepResult::Done => return Ok(()),
-            _ if attempts < 50 => {
-                attempts += 1;
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            other => anyhow::bail!("backup did not finish: {other:?}"),
-        }
-    }
+/// `pg_dump` of the database at `url` into a new file at `target`.
+fn dump_database(url: &str, target: &std::path::Path) -> anyhow::Result<()> {
+    let status =
+        std::process::Command::new("pg_dump").arg("--format=custom").arg("--file").arg(target).arg("--dbname").arg(url).status()?;
+    anyhow::ensure!(status.success(), "pg_dump failed: {status}");
+    Ok(())
 }
 
 #[cfg(test)]

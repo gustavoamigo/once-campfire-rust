@@ -614,7 +614,7 @@ fn destroy_attachment(conn: &rusqlite::Connection, record_type: &str, record_id:
     Ok(Some(blob_id))
 }
 
-/// A storage error inside a database closure. SQLite's own errors stay `Error::Sqlite`, so that
+/// A storage error inside a database closure. The database's own errors stay `Error::Database`, so that
 /// `is_record_not_unique` sees them. (Neither crate depends on the other, so this can't be a
 /// `From` impl.)
 pub fn storage_error(error: campfire_storage::Error) -> campfire_db::Error {
@@ -631,8 +631,8 @@ mod tests {
     /// A unique index refusing a blob or attachment row inside `User.create!` is rescued as
     /// `ActiveRecord::RecordNotUnique`, like the user row's own.
     #[test]
-    fn storage_errors_keep_sqlites_own() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+    fn storage_errors_keep_the_databases_own() {
+        let conn = rusqlite::Connection::open_scratch().unwrap();
         conn.execute_batch("CREATE TABLE blobs (key TEXT UNIQUE); INSERT INTO blobs VALUES ('a')").unwrap();
         let unique = conn.execute("INSERT INTO blobs VALUES ('a')", []).unwrap_err();
         assert!(storage_error(campfire_storage::Error::Sql(unique)).is_record_not_unique());

@@ -163,9 +163,11 @@ fn timestamps_are_written_like_active_record() {
     let attributes = NewMessage { room_id: id("hq"), creator_id: id("david"), body: Some("x".into()), ..Default::default() };
     let message = t.write(move |tx| Message::create(tx, attributes));
     let (created_at, typeof_created): (String, String) = t.read(|c| {
-        Ok(c.query_row("SELECT created_at, typeof(created_at) FROM messages WHERE id = ?", [message.id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        Ok(c.query_row("SELECT created_at, pg_typeof(created_at)::text FROM messages WHERE id = ?", [message.id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?)
     });
-    assert_eq!((created_at.as_str(), typeof_created.as_str()), ("2026-09-26 12:34:56.123456", "text"));
+    assert_eq!((created_at.as_str(), typeof_created.as_str()), ("2026-09-26 12:34:56.123456", "timestamp without time zone"));
 
     t.clock.travel_to(Timestamp::parse_db("2026-09-26 12:00:00").unwrap().jiff());
     let attributes = NewMessage { room_id: id("hq"), creator_id: id("david"), body: Some("y".into()), ..Default::default() };

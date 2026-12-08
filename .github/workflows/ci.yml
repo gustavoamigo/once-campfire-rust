@@ -18,6 +18,16 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 90
+    # The tests' databases: each test creates its own on this server (crates/pg/src/scratch.rs).
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: --locale=C.UTF-8
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,8 +67,9 @@ jobs:
       # Each check runs even when an earlier one fails, so one run shows every failure.
       - name: Rustfmt, clippy and tests
         run: |
-          docker run --rm --user "$(id -u):$(id -g)" \
+          docker run --rm --user "$(id -u):$(id -g)" --network host \
             --volume "$PWD:/src" --workdir /src \
+            --env CAMPFIRE_TEST_DATABASE_URL="host=127.0.0.1 user=postgres dbname=postgres" \
             --env HOME=/tmp --env CARGO_HOME=/src/.cargo-home --env CARGO_TERM_COLOR=always \
             --env CAMPFIRE_REQUIRE_SEED=1 \
             campfire-toolchain sh -uc '

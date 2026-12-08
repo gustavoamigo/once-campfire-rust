@@ -63,7 +63,7 @@ mod tests {
     #[test]
     fn a_body_whose_plain_text_raises_has_none() {
         let rich_text = AppRichText::new(Arc::new(Secrets::new("test-secret")), Arc::new(campfire_kit::SystemClock));
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = Connection::open_scratch().unwrap();
         // Rails raises `ArgumentError: invalid base64` reading the mention.
         let html =
             r#"Hey <action-text-attachment sgid="!!!" content-type="application/vnd.campfire.mention"></action-text-attachment> there"#;

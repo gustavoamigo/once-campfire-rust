@@ -66,12 +66,12 @@ fn default_involvement_for_new_users() {
 }
 
 #[test]
-fn granted_memberships_are_stamped_by_sqlite() {
-    // insert_all lets SQLite fill the timestamps: STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW').
+fn granted_memberships_are_stamped_by_the_database() {
+    // insert_all lets the database fill the timestamps: CURRENT_TIMESTAMP.
     let t = TestDb::new();
     let room = t.write(|tx| Room::create_for(tx, RoomType::Closed, Some("Hello!"), id("david"), &[id("kevin")]));
     let created_at: String = t.read(|c| Ok(c.query_row("SELECT created_at FROM memberships WHERE room_id = ?", [room.id], |r| r.get(0))?));
-    assert_eq!(created_at.len(), "2026-09-26 12:25:26.826".len(), "{created_at}");
+    assert!(crate::Timestamp::parse_db(&created_at).is_some(), "{created_at}");
 }
 
 #[test]
