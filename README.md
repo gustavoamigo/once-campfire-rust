@@ -81,7 +81,11 @@ bench/run
 Tests need a PostgreSQL server where they may create and drop databases:
 `CAMPFIRE_TEST_DATABASE_URL` is its connection string (default
 `host=127.0.0.1 user=postgres dbname=postgres`), and each test gets a scratch database of its own.
-Seed generation and parity checks need Docker. Tests without the seed skip app integration tests.
+The role must be a superuser, because a seed loads with foreign keys unchecked, as Rails loads
+it. `pg_dump` on the `PATH` must be of the server's major version.
+Seed generation and parity checks need Docker. A seed is the SQLite database the Rails reference
+writes; the integration tests copy its rows into their scratch database. Tests without the seed
+skip app integration tests.
 For local development, run `cargo run -p campfire -- server` with `SECRET_KEY_BASE` set
 (or `SECRET_KEY_BASE_DUMMY=1`). Build an image with `docker build -t campfire-rust .`.
 
@@ -104,8 +108,12 @@ behavior changes and compatibility limits are listed below.
   rusqlite's API through [`crates/pg`](crates/pg), which serves it on `tokio-postgres`.
   `prepare-backup` writes a `pg_dump` archive, `storage/backups/<env>.dump`. Sort the database's
   text in byte order, as SQLite did, by creating it with the `C` or `C.UTF-8` collation.
+  Column lengths are enforced, as SQLite didn't: a boost is 16 characters at most. The response
+  cache's commit check, `pg_current_snapshot()`, sees every database on the server, so another
+  database's commits empty it too: never stale, but fewer hits on a shared server.
 - **Search on PostgreSQL:** a GIN-indexed `tsvector` with the `english` configuration replaces
-  FTS5. Words are split at every non-letter, non-digit character, as FTS5 did, and stemmed by
+  FTS5. Words are split at every non-letter, non-digit character, as FTS5 did (the index holds
+  the split words, `red png` for `red.png`), and stemmed by
   Snowball's English stemmer (Porter2, where FTS5 used Porter); English stop words (`the`,
   `and`, ...) never match.
 - **SQLite semantics kept:** user filtering matches names with `ILIKE`, case-insensitively as

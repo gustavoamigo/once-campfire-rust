@@ -255,7 +255,8 @@ async fn a_message_whose_plain_text_raises_goes_out_without_one() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     let message = messages_in(&app, ALL_TALK).await.pop().unwrap();
     assert_eq!(message.client_message_id, "bad-sgid-upload");
-    assert_eq!(plain_texts(&app, message).await, ("red.png".into(), "David: red.png".into(), "red.png".into()));
+    // The search index holds the words, split as FTS5 split them (README, "Search on PostgreSQL").
+    assert_eq!(plain_texts(&app, message).await, ("red png".into(), "David: red.png".into(), "red.png".into()));
 }
 
 #[tokio::test]

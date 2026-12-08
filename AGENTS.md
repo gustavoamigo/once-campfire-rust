@@ -10,8 +10,9 @@ faster or better.
 - Stay compatible with existing installs unless told otherwise: the storage layout and
   signed/encrypted cookies (so people stay signed in across an upgrade). This fork's database is
   PostgreSQL, so an install's SQLite database doesn't carry over.
-- Tests need PostgreSQL: `CAMPFIRE_TEST_DATABASE_URL` names a server where they may create
-  databases (see `crates/pg/src/scratch.rs`).
+- Tests need PostgreSQL: `CAMPFIRE_TEST_DATABASE_URL` names a server and a superuser role that
+  may create databases (see `crates/pg/src/scratch.rs`). Seeds stay SQLite, the reference's
+  output; `campfire_db::seed` copies one into a test's database.
 - List every deliberate divergence under "Known differences" in `README.md`, and update the tests
   and parity masks it affects.
 - Port-owned frontend changes go in `crates/assets/overrides/`, which shadows the reference's assets

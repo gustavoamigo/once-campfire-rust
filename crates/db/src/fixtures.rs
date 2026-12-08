@@ -209,7 +209,7 @@ fn is_datetime_column(column: &str) -> bool {
     column.ends_with("_at")
 }
 
-fn insert_row(conn: &Connection, table: &str, row: &BTreeMap<String, Value>) -> Result<()> {
+pub(crate) fn insert_row(conn: &Connection, table: &str, row: &BTreeMap<String, Value>) -> Result<()> {
     let columns: Vec<String> = row.keys().map(|c| format!(r#""{c}""#)).collect();
     let sql = format!(r#"INSERT INTO "{table}" ({}) VALUES ({})"#, columns.join(", "), crate::sql::placeholders(row.len()));
     conn.execute(&sql, rusqlite::params_from_iter(row.values()))?;
@@ -223,7 +223,7 @@ pub fn reset_id_sequence(conn: &Connection, table: &str) -> Result<()> {
     Ok(())
 }
 
-fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position",
     )?;
