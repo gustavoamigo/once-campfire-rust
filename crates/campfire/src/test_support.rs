@@ -1,6 +1,6 @@
 //! What the seed-backed tests share: they boot the whole app over a copy of a reference-built
 //! parity seed (`parity/bin/seed build <name>`, which needs Docker), and pass without running when
-//! it hasn't been built.
+//! it hasn't been built. The seed's SQLite rows are copied into a scratch PostgreSQL database.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,14 @@ pub fn seed_dir(name: &str) -> Option<PathBuf> {
     assert!(std::env::var_os("CAMPFIRE_REQUIRE_SEED").is_none(), "parity/.seed/{name} isn't built (parity/bin/seed build {name})");
     note_missing(name);
     None
+}
+
+/// The seed's rows in a scratch database of their own, dropped with it; `alone`, the only one
+/// while it lives (`ScratchDatabase::create_alone`).
+pub fn seed_database(seed: &Path, alone: bool) -> rusqlite::ScratchDatabase {
+    let database = if alone { rusqlite::ScratchDatabase::create_alone() } else { rusqlite::ScratchDatabase::create() }.unwrap();
+    campfire_db::seed::load(database.url(), &seed.join("db/production.sqlite3")).unwrap();
+    database
 }
 
 /// Once per seed, and straight to stderr: libtest captures `eprintln!` from a passing test.

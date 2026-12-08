@@ -14,7 +14,7 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::concerns::{Before, before_actions, current_user};
-use crate::test_support::seed_dir;
+use crate::test_support::{seed_database, seed_dir};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -54,13 +54,24 @@ fn vectors() -> Vectors {
 struct Test {
     booted: Booted,
     _dir: tempfile::TempDir,
+    _database: rusqlite::ScratchDatabase,
 }
 
 async fn boot_seeded() -> Option<Test> {
+    boot_seed(false).await
+}
+
+/// [`boot_seeded`] on the only scratch database while it lives: the response cache's tests count
+/// hits, and a commit to any database on the server invalidates the cache.
+async fn boot_seeded_alone() -> Option<Test> {
+    boot_seed(true).await
+}
+
+async fn boot_seed(alone: bool) -> Option<Test> {
     let seed = seed_dir("default")?;
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("db")).unwrap();
-    std::fs::copy(seed.join("db/production.sqlite3"), dir.path().join("db/production.sqlite3")).unwrap();
+    let database = seed_database(&seed, alone);
+    let url = database.url().to_owned();
     copy_dir(&seed.join("storage"), &dir.path().join("files"));
     let root = dir.path().to_string_lossy().into_owned();
     let secret = parity_env("SECRET_KEY_BASE").unwrap();
@@ -69,10 +80,11 @@ async fn boot_seeded() -> Option<Test> {
         "DISABLE_SSL" => Some("true".into()),
         "APP_VERSION" | "GIT_REVISION" => Some("parity".into()),
         "CAMPFIRE_STORAGE_PATH" => Some(root.clone()),
+        "DATABASE_URL" => Some(url.clone()),
         _ => None,
     })
     .unwrap();
-    Some(Test { booted: boot(config).await.unwrap(), _dir: dir })
+    Some(Test { booted: boot(config).await.unwrap(), _dir: dir, _database: database })
 }
 
 fn copy_dir(from: &Path, to: &Path) {

@@ -15,6 +15,8 @@ pub mod models;
 pub mod rich_text;
 pub mod schema;
 #[cfg(feature = "test-support")]
+pub mod seed;
+#[cfg(feature = "test-support")]
 pub mod testing;
 pub mod time;
 

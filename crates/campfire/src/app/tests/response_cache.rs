@@ -3,7 +3,7 @@ use std::io::Read;
 use std::sync::atomic::Ordering;
 
 async fn fixture() -> Option<(Test, String, i64, i64)> {
-    let test = boot_seeded().await?;
+    let test = boot_seeded_alone().await?;
     let session = &vectors().sessions[0];
     let name = session.user_name.clone();
     let (user, room) = test.booted.app.db.read(move |conn| {
@@ -231,9 +231,9 @@ async fn timestamp_free_foreign_edits_invalidate_nested_fragments_and_validators
             [message],
         )
         .unwrap();
-    foreign.execute("UPDATE boosts SET content = 'Foreign replacement boost' WHERE message_id = ?", [message]).unwrap();
+    foreign.execute("UPDATE boosts SET content = 'Foreign boost' WHERE message_id = ?", [message]).unwrap();
     let after = send(&test.booted.router, get_with_cookie(&path, &cookie)).await;
-    for changed in ["Foreign renamed creator", "Foreign replacement body", "Foreign replacement boost"] {
+    for changed in ["Foreign renamed creator", "Foreign replacement body", "Foreign boost"] {
         assert!(after.text().contains(changed), "missing {changed}");
     }
     assert_ne!(after.header("etag"), before.header("etag"));

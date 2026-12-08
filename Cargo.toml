@@ -42,6 +42,8 @@ serde_yaml   = "0.9"
 # served on PostgreSQL (tokio-postgres) by crates/pg, which every crate depends on under rusqlite's name.
 rusqlite     = { package = "campfire_pg", path = "crates/pg" }
 tokio-postgres = "0.7"
+# SQLite itself, only to read the parity seeds the reference Rails app writes (`campfire_db::seed`).
+sqlite       = { package = "rusqlite", version = "0.40", default-features = false, features = ["bundled"] }
 askama       = "0.14"
 jiff         = { version = "0.2", features = ["serde"] }
 thiserror    = "2"

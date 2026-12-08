@@ -13,7 +13,7 @@ use tower::ServiceExt;
 
 use crate::app::{Booted, boot};
 use crate::config::Config;
-use crate::test_support::seed_dir;
+use crate::test_support::{seed_database, seed_dir};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const HOST: &str = "campfire.test";
@@ -25,13 +25,14 @@ struct Test {
     booted: Booted,
     labels: serde_json::Value,
     _dir: tempfile::TempDir,
+    _database: rusqlite::ScratchDatabase,
 }
 
 async fn boot_seed(name: &str) -> Option<Test> {
     let seed = seed_dir(name)?;
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("db")).unwrap();
-    std::fs::copy(seed.join("db/production.sqlite3"), dir.path().join("db/production.sqlite3")).unwrap();
+    let database = seed_database(&seed, false);
+    let url = database.url().to_owned();
     if seed.join("storage").exists() {
         copy_dir(&seed.join("storage"), &dir.path().join("files"));
     }
@@ -43,10 +44,11 @@ async fn boot_seed(name: &str) -> Option<Test> {
         "DISABLE_SSL" => Some("true".into()),
         "APP_VERSION" | "GIT_REVISION" => Some("parity".into()),
         "CAMPFIRE_STORAGE_PATH" => Some(root.clone()),
+        "DATABASE_URL" => Some(url.clone()),
         _ => None,
     })
     .unwrap();
-    Some(Test { booted: boot(config).await.unwrap(), labels, _dir: dir })
+    Some(Test { booted: boot(config).await.unwrap(), labels, _dir: dir, _database: database })
 }
 
 fn parity_env(name: &str) -> Option<String> {

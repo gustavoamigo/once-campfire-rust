@@ -1,7 +1,8 @@
 use super::*;
 
 fn store(capacity: usize) -> (rusqlite::ScratchDatabase, Connection, Arc<Store>) {
-    let database = rusqlite::ScratchDatabase::create().unwrap();
+    // Alone: a commit to any database on the server moves the cache's generation.
+    let database = rusqlite::ScratchDatabase::create_alone().unwrap();
     let writer = Connection::connect(database.url()).unwrap();
     writer.execute_batch("CREATE TABLE records (value TEXT); INSERT INTO records VALUES ('before');").unwrap();
     let cache = Store::open(database.url(), capacity).unwrap();
