@@ -466,9 +466,10 @@ async fn backup_snapshots_the_live_database() {
     let Some(test) = boot_seeded().await else { return };
     let config = &test.booted.app.config;
     backup(config).unwrap();
-    let snapshot = rusqlite::Connection::open(config.storage.backup_file()).unwrap();
-    let users: i64 = snapshot.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0)).unwrap();
-    assert!(users > 0);
+    // A `pg_dump` custom-format archive, which names its tables in its table of contents.
+    let archive = std::fs::read(config.storage.backup_file()).unwrap();
+    assert!(archive.starts_with(b"PGDMP"), "not a pg_dump archive");
+    assert!(archive.windows(b"users".len()).any(|w| w == b"users"));
     let leftovers: Vec<_> = std::fs::read_dir(&config.storage.backups)
         .unwrap()
         .flatten()

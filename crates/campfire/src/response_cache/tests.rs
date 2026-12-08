@@ -1,12 +1,11 @@
 use super::*;
 
-fn store(capacity: usize) -> (tempfile::TempDir, Connection, Arc<Store>) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cache.sqlite3");
-    let writer = Connection::open(&path).unwrap();
-    writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE records (value TEXT); INSERT INTO records VALUES ('before');").unwrap();
-    let cache = Store::open(&path, capacity).unwrap();
-    (dir, writer, cache)
+fn store(capacity: usize) -> (rusqlite::ScratchDatabase, Connection, Arc<Store>) {
+    let database = rusqlite::ScratchDatabase::create().unwrap();
+    let writer = Connection::connect(database.url()).unwrap();
+    writer.execute_batch("CREATE TABLE records (value TEXT); INSERT INTO records VALUES ('before');").unwrap();
+    let cache = Store::open(database.url(), capacity).unwrap();
+    (database, writer, cache)
 }
 
 fn ticket(store: &Arc<Store>, key: &str) -> Ticket {
@@ -25,7 +24,8 @@ fn committed_external_writes_invalidate_without_timestamp_changes() {
     cache.put(&old, response("before"));
     assert_eq!(cache.get(&old).unwrap().body, "before");
     writer.execute_batch("BEGIN; UPDATE records SET value = 'after';").unwrap();
-    assert!(cache.get(&old).is_some(), "an uncommitted transaction is invisible");
+    // A transaction that has started writing already moves the snapshot (its id is assigned),
+    // so the cache lets go early: conservative, never stale.
     writer.execute_batch("COMMIT;").unwrap();
     assert!(cache.get(&old).is_none());
     assert!(cache.get(&ticket(&cache, "room")).is_none());

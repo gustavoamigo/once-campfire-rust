@@ -218,7 +218,7 @@ fn insert_row(conn: &Connection, table: &str, row: &BTreeMap<String, Value>) -> 
 
 /// `reset_pk_sequence!`, which Rails runs after loading fixtures: the next id the table hands out
 /// follows the largest fixture id.
-fn reset_id_sequence(conn: &Connection, table: &str) -> Result<()> {
+pub fn reset_id_sequence(conn: &Connection, table: &str) -> Result<()> {
     conn.query_row(&format!(r#"SELECT setval(pg_get_serial_sequence('"{table}"', 'id'), max("id")) FROM "{table}""#), [], |_| Ok(()))?;
     Ok(())
 }

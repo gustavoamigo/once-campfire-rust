@@ -43,17 +43,17 @@ pub struct TestApp {
     pub clock: Arc<TestClock>,
     pub url: String,
     pub origin: String,
-    _dir: tempfile::TempDir,
+    _database: rusqlite::ScratchDatabase,
 }
 
 pub async fn start() -> TestApp {
-    let dir = tempfile::tempdir().unwrap();
+    let database = rusqlite::ScratchDatabase::create().unwrap();
     let sink = Arc::new(CableSink::default());
     let clock = Arc::new(TestClock::new());
     let secrets = Arc::new(Secrets::new(SECRET_KEY_BASE));
     let rich_text = Arc::new(AppRichText::new(secrets.clone(), clock.clone()));
     let env = campfire_db::Env { clock: clock.clone(), sink: sink.clone(), rich_text, bcrypt_cost: 4 };
-    let mut config = campfire_db::Config::new(dir.path().join("test.sqlite3"));
+    let mut config = campfire_db::Config::new(database.url());
     config.readers = 2;
     config.environment = "test".into();
     let db = Database::open(config, env).unwrap();
@@ -81,7 +81,7 @@ pub async fn start() -> TestApp {
         clock,
         url: format!("ws://{addr}/cable"),
         origin: format!("http://{addr}"),
-        _dir: dir,
+        _database: database,
     }
 }
 

@@ -113,7 +113,7 @@ async fn foreign_and_local_writers_change_cached_room_content() {
     let Some((test, cookie, _user, room)) = fixture().await else { return };
     let path = format!("/rooms/{room}");
     let initial = warm(&test, &path, &cookie).await;
-    let foreign = rusqlite::Connection::open(test.booted.app.db.path()).unwrap();
+    let foreign = rusqlite::Connection::connect(test.booted.app.db.url()).unwrap();
     foreign.execute("UPDATE rooms SET name = 'Changed externally without a timestamp' WHERE id = ?", [room]).unwrap();
     let after = send(&test.booted.router, get_with_cookie(&path, &cookie)).await;
     assert!(after.text().contains("Changed externally without a timestamp"));
@@ -138,7 +138,7 @@ async fn revoked_sessions_and_changed_tokens_cannot_reuse_private_responses() {
         let path = format!("/rooms/{room}");
         warm(&test, &path, &cookie).await;
         let before = hits(&test);
-        let foreign = rusqlite::Connection::open(test.booted.app.db.path()).unwrap();
+        let foreign = rusqlite::Connection::connect(test.booted.app.db.url()).unwrap();
         foreign.execute(mutation, [user]).unwrap();
         let revoked = send(&test.booted.router, get_with_cookie(&path, &cookie)).await;
         assert_eq!(revoked.status, StatusCode::FOUND);
@@ -153,7 +153,7 @@ async fn changed_users_and_room_permissions_are_checked_before_cache_hits() {
     let Some((test, cookie, user, room)) = fixture().await else { return };
     let path = format!("/rooms/{room}");
     warm(&test, &path, &cookie).await;
-    let foreign = rusqlite::Connection::open(test.booted.app.db.path()).unwrap();
+    let foreign = rusqlite::Connection::connect(test.booted.app.db.url()).unwrap();
     foreign.execute("UPDATE users SET name = 'Renamed current user' WHERE id = ?", [user]).unwrap();
     let renamed = send(&test.booted.router, get_with_cookie(&path, &cookie)).await;
     assert!(renamed.text().contains("Renamed current user"));
@@ -218,7 +218,7 @@ async fn fresh_trace_headers_do_not_disable_hits_or_replay_old_request_ids() {
 #[tokio::test]
 async fn timestamp_free_foreign_edits_invalidate_nested_fragments_and_validators() {
     let Some((test, cookie, _user, room)) = fixture().await else { return };
-    let foreign = rusqlite::Connection::open(test.booted.app.db.path()).unwrap();
+    let foreign = rusqlite::Connection::connect(test.booted.app.db.url()).unwrap();
     let (message, creator): (i64, i64) = foreign.query_row(
         "SELECT messages.id, messages.creator_id FROM messages JOIN boosts ON boosts.message_id = messages.id WHERE messages.room_id = ? ORDER BY messages.id LIMIT 1", [room], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
@@ -307,7 +307,7 @@ async fn flash_is_rendered_and_consumed_fresh_instead_of_reusing_or_populating_a
 #[tokio::test]
 async fn cached_opengraph_fragments_preserve_actual_origin_filtering() {
     let Some((test, cookie, _user, room)) = fixture().await else { return };
-    let foreign = rusqlite::Connection::open(test.booted.app.db.path()).unwrap();
+    let foreign = rusqlite::Connection::connect(test.booted.app.db.url()).unwrap();
     let message: i64 =
         foreign.query_row("SELECT id FROM messages WHERE room_id = ? ORDER BY created_at DESC LIMIT 1", [room], |row| row.get(0)).unwrap();
     let embed = r#"<action-text-attachment content-type="application/vnd.actiontext.opengraph-embed" url="https://one.example/embed.png" href="https://one.example/host-sensitive" filename="Origin-sensitive embed"></action-text-attachment>"#;
@@ -341,7 +341,7 @@ async fn delayed_detached_render_does_not_poison_a_new_generation() {
     use crate::controllers::presenters::{Presenter, page};
     let Some((test, _cookie, _user, room)) = fixture().await else { return };
     let app = test.booted.app.clone();
-    let foreign = rusqlite::Connection::open(app.db.path()).unwrap();
+    let foreign = rusqlite::Connection::connect(app.db.url()).unwrap();
     let id: i64 =
         foreign.query_row("SELECT id FROM messages WHERE room_id = ? ORDER BY created_at DESC LIMIT 1", [room], |row| row.get(0)).unwrap();
     foreign

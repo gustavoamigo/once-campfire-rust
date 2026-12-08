@@ -291,7 +291,7 @@ const SECRET_KEY_BASE: &str = "integrations-test-secret-key-base";
 /// The reference fixtures in a fresh database (like `fixtures :all`), with the app's rich text.
 pub struct TestDb {
     pub db: campfire_db::Database,
-    path: std::path::PathBuf,
+    _database: rusqlite::ScratchDatabase,
 }
 
 impl TestDb {
@@ -302,15 +302,11 @@ impl TestDb {
         use rails_compat::Secrets;
 
         use crate::rich_text::AppRichText;
-        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("campfire-integrations-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
+        let database = rusqlite::ScratchDatabase::create().unwrap();
         let clock = Arc::new(TestClock::new());
         let rich_text = Arc::new(AppRichText::new(Arc::new(Secrets::new(SECRET_KEY_BASE)), clock.clone()));
         let env = Env { clock, sink: Arc::new(NullSink), rich_text, bcrypt_cost: 4 };
-        let mut config = Config::new(path.join("test.sqlite3"));
+        let mut config = Config::new(database.url());
         config.environment = "test".into();
         let db = Database::open(config, env).unwrap();
         db.write_blocking(|tx| {
@@ -318,16 +314,10 @@ impl TestDb {
             fixtures::load(tx.conn(), &fixtures::reference_dir(), &options)
         })
         .unwrap();
-        Self { db, path }
+        Self { db, _database: database }
     }
 
     pub fn id(label: &str) -> i64 {
         campfire_db::fixtures::identify(label)
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
     }
 }

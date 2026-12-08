@@ -6,17 +6,21 @@ use super::*;
 use crate::app::{Booted, boot};
 use crate::config::Config;
 
-/// An app booted over an empty storage directory, for its runner's handlers to receive.
-async fn app() -> (Booted, tempfile::TempDir) {
+/// An app booted over an empty storage directory and database, for its runner's handlers to
+/// receive.
+async fn app() -> (Booted, (tempfile::TempDir, rusqlite::ScratchDatabase)) {
     let dir = tempfile::tempdir().unwrap();
+    let database = rusqlite::ScratchDatabase::create().unwrap();
     let root = dir.path().to_string_lossy().into_owned();
+    let url = database.url().to_owned();
     let config = Config::from_lookup(|name| match name {
         "SECRET_KEY_BASE_DUMMY" => Some("1".into()),
         "CAMPFIRE_STORAGE_PATH" => Some(root.clone()),
+        "DATABASE_URL" => Some(url.clone()),
         _ => None,
     })
     .unwrap();
-    (boot(config).await.unwrap(), dir)
+    (boot(config).await.unwrap(), (dir, database))
 }
 
 /// A handler that reports each event it performs, after `gate` lets it through (when given).

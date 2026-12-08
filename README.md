@@ -4,6 +4,9 @@ A Rust implementation of [ONCE Campfire](https://github.com/basecamp/once-campfi
 existing SQLite database, storage layout and signed/encrypted cookies, so existing installs can
 upgrade without migrating data or signing everyone out.
 
+**This fork runs on PostgreSQL** instead of SQLite (`DATABASE_URL`); see
+[Known differences](#known-differences). It doesn't read an existing SQLite install's database.
+
 One `campfire` executable replaces Ruby, Puma, Redis, Resque and Thruster, with libvips and ffmpeg
 for media. The Rails frontend ships with a few [port-owned overrides](crates/assets/OVERRIDES.md).
 The app includes TLS, HTTP/2, Web Push, bot webhooks, search and Action Cable-compatible WebSockets.
@@ -75,6 +78,9 @@ parity/bin/candidate compare
 bench/run
 ```
 
+Tests need a PostgreSQL server where they may create and drop databases:
+`CAMPFIRE_TEST_DATABASE_URL` is its connection string (default
+`host=127.0.0.1 user=postgres dbname=postgres`), and each test gets a scratch database of its own.
 Seed generation and parity checks need Docker. Tests without the seed skip app integration tests.
 For local development, run `cargo run -p campfire -- server` with `SECRET_KEY_BASE` set
 (or `SECRET_KEY_BASE_DUMMY=1`). Build an image with `docker build -t campfire-rust .`.
@@ -91,6 +97,20 @@ behavior changes and compatibility limits are listed below.
 
 <details>
 <summary>Differences from Rails</summary>
+
+- **PostgreSQL:** the database is PostgreSQL 17 (`DATABASE_URL`, a libpq connection string or
+  URL; default `host=localhost dbname=campfire_<RAILS_ENV>`). The schema is `db/schema.rb` in the
+  PostgreSQL adapter's types, with identity ids and deferrable foreign keys. Models keep
+  rusqlite's API through [`crates/pg`](crates/pg), which serves it on `tokio-postgres`.
+  `prepare-backup` writes a `pg_dump` archive, `storage/backups/<env>.dump`. Sort the database's
+  text in byte order, as SQLite did, by creating it with the `C` or `C.UTF-8` collation.
+- **Search on PostgreSQL:** a GIN-indexed `tsvector` with the `english` configuration replaces
+  FTS5. Words are split at every non-letter, non-digit character, as FTS5 did, and stemmed by
+  Snowball's English stemmer (Porter2, where FTS5 used Porter); English stop words (`the`,
+  `and`, ...) never match.
+- **SQLite semantics kept:** user filtering matches names with `ILIKE`, case-insensitively as
+  SQLite's `LIKE` did (now beyond ASCII too), with no escape character. Unnamed rooms sort first.
+  Rows `insert_all` stamps carry microseconds rather than SQLite's milliseconds.
 
 - Broadcast rendering captures its fragment generation before reading the view, and
   uses a separate namespace from request-host-dependent fragments.
@@ -121,16 +141,16 @@ behavior changes and compatibility limits are listed below.
   base URL, preventing a request's Host from changing other users' links. Authenticated room,
   messages, sidebar and search responses also retain their completed identity/gzip representation
   for up to 15 seconds in a bounded 64 MiB store (`CAMPFIRE_RESPONSE_CACHE_MB=0` disables it).
-  Authentication and permissions are checked on every request; any SQLite commit, including
-  another process's writes, invalidates previous responses. Cookies, flash, request variants,
+  Authentication and permissions are checked on every request; any commit, including
+  another process's writes, invalidates previous responses (so does a transaction that starts
+  writing, which moves PostgreSQL's snapshot). Cookies, flash, request variants,
   conditional requests and HEAD retain their normal behavior. Message fragments share the
   existing 32 MiB budget across origins and database generations, so direct SQL edits remain visible even
   without timestamp updates. Message ETags include rendered dependencies; messages omit
   `Last-Modified` because row timestamps cannot validate foreign edits. An `If-Modified-Since`
   request receives the current body.
-- **SQLite:** boot adds `index_messages_on_room_id_and_created_at` and
+- **Indexes:** boot adds `index_messages_on_room_id_and_created_at` and
   `index_messages_on_room_id_and_updated_at` if missing. They remain compatible with Rails.
-  Memory mapping is disabled; reads use SQLite's page cache.
 - **Media formats:** libvips 8.16.1 and ffmpeg 7.1.5 use the Rails image's Debian sources, with
   byte-identical thumbnails, posters and metadata for supported formats. libvips omits loaders
   Rails already blocks. ffmpeg omits external-library-only formats: tracker modules, game-console

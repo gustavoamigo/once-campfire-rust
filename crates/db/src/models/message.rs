@@ -78,7 +78,7 @@ const SELECT_REACHABLE: &str = concat!(
 /// The full-text match, given the terms from [`match_terms`]. `plainto_tsquery` requires every
 /// word and reads none as query syntax, as quoting each word for FTS5 did (Rails passes the words
 /// straight to `MATCH`, where `NOT`, `AND`, `OR` or `NEAR` in the wrong place is a syntax error, a
-/// 500). The `english` configuration stems as FTS5's `porter` tokenizer did, and also drops
+/// 500). The `english` configuration stems with Porter2 where FTS5 used Porter, and also drops
 /// English stop words, so a search for only "the" finds nothing. The GIN index in `schema.sql`
 /// covers this expression.
 macro_rules! search_match {
