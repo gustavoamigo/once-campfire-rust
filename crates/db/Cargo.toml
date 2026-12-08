@@ -29,7 +29,6 @@ test-support = ["dep:serde_yaml", "dep:crc32fast", "dep:base64"]
 
 [dev-dependencies]
 campfire_db = { path = ".", features = ["test-support"] }
-tempfile.workspace = true
 sha1.workspace = true
 hex.workspace = true
 

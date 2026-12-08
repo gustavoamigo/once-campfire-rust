@@ -3,7 +3,7 @@ use std::fmt;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Database(#[from] rusqlite::Error),
 
     /// `ActiveRecord::RecordNotFound`
     #[error("Couldn't find {0}")]
@@ -31,11 +31,7 @@ impl Error {
 
     /// `ActiveRecord::RecordNotUnique`: a unique index refused the write.
     pub fn is_record_not_unique(&self) -> bool {
-        matches!(
-            self,
-            Self::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
-                if matches!(failure.extended_code, rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY)
-        )
+        matches!(self, Self::Database(error) if error.is_unique_violation())
     }
 }
 
@@ -105,7 +101,7 @@ mod tests {
 
     #[test]
     fn unique_violations_are_record_not_unique() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let conn = rusqlite::Connection::open_scratch().unwrap();
         conn.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE)").unwrap();
         conn.execute("INSERT INTO users VALUES (1, 'a@example.com')", []).unwrap();
         let insert = |sql: &str| Error::from(conn.execute(sql, []).unwrap_err());

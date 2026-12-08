@@ -94,10 +94,10 @@ pub(super) fn dump(conn: &Connection, table: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs CAMPFIRE_RUBY_FIXTURES_DB, a database the reference app filled with `db:fixtures:load`"]
+#[ignore = "needs CAMPFIRE_RUBY_FIXTURES_DB, the connection string of a database the reference app filled with `db:fixtures:load`"]
 fn fixtures_match_ruby_row_for_row() {
-    let path = std::env::var("CAMPFIRE_RUBY_FIXTURES_DB").expect("CAMPFIRE_RUBY_FIXTURES_DB");
-    let ruby = Connection::open(path).unwrap();
+    let url = std::env::var("CAMPFIRE_RUBY_FIXTURES_DB").expect("CAMPFIRE_RUBY_FIXTURES_DB");
+    let ruby = Connection::connect(&url).unwrap();
     let t = TestDb::new();
     let tables = [
         "accounts", "action_text_rich_texts", "boosts", "memberships", "messages", "push_subscriptions", "rooms", "searches", "sessions",
@@ -113,10 +113,9 @@ fn fixtures_match_ruby_row_for_row() {
 #[test]
 #[ignore = "writes a database to CAMPFIRE_EXPORT_DB for the Rails rollback check"]
 fn export_database_for_rails() {
-    let path = std::env::var("CAMPFIRE_EXPORT_DB").expect("CAMPFIRE_EXPORT_DB");
-    let _ = std::fs::remove_file(&path);
+    let url = std::env::var("CAMPFIRE_EXPORT_DB").expect("CAMPFIRE_EXPORT_DB");
     let env = crate::Env { bcrypt_cost: 4, ..Default::default() };
-    let mut config = crate::Config::new(&path);
+    let mut config = crate::Config::new(url);
     config.environment = "test".into();
     let db = crate::Database::open(config, env).unwrap();
     db.write_blocking(|tx| {

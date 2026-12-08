@@ -614,7 +614,7 @@ fn destroy_attachment(conn: &rusqlite::Connection, record_type: &str, record_id:
     Ok(Some(blob_id))
 }
 
-/// A storage error inside a database closure. SQLite's own errors stay `Error::Sqlite`, so that
+/// A storage error inside a database closure. The database's own errors stay `Error::Database`, so that
 /// `is_record_not_unique` sees them. (Neither crate depends on the other, so this can't be a
 /// `From` impl.)
 pub fn storage_error(error: campfire_storage::Error) -> campfire_db::Error {

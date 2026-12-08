@@ -133,10 +133,10 @@ fn normalized_dump(conn: &Connection, table: &str, order: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs CAMPFIRE_RUBY_SCENARIO_DB, the reference app's database after scenario.rb"]
+#[ignore = "needs CAMPFIRE_RUBY_SCENARIO_DB, the connection string of the reference app's database after scenario.rb"]
 fn scenario_matches_ruby() {
-    let path = std::env::var("CAMPFIRE_RUBY_SCENARIO_DB").expect("CAMPFIRE_RUBY_SCENARIO_DB");
-    let ruby = Connection::open(path).unwrap();
+    let url = std::env::var("CAMPFIRE_RUBY_SCENARIO_DB").expect("CAMPFIRE_RUBY_SCENARIO_DB");
+    let ruby = Connection::connect(&url).unwrap();
     let t = TestDb::new();
     run_scenario(&t);
 

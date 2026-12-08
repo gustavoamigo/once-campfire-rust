@@ -10,7 +10,7 @@ use crate::models::membership::membership_columns;
 use crate::models::user::user_columns;
 use crate::models::{Membership, Message, User};
 use crate::sql::{self, CachedStatements, columns, placeholders, query_all, query_one};
-use crate::time::{SQLITE_NOW, Timestamp};
+use crate::time::{DB_NOW, Timestamp};
 
 /// The STI `type` column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -383,7 +383,7 @@ impl Room {
 fn insert_memberships(tx: &Tx<'_>, room_id: i64, involvement: &str, user_ids: &[i64]) -> Result<()> {
     // In batches: SQLite binds at most 32,766 variables per statement, 3 per row here.
     for user_ids in user_ids.chunks(MEMBERSHIP_INSERT_BATCH) {
-        let rows: Vec<String> = user_ids.iter().map(|_| format!("({SQLITE_NOW}, ?, ?, {SQLITE_NOW}, ?)")).collect();
+        let rows: Vec<String> = user_ids.iter().map(|_| format!("({DB_NOW}, ?, ?, {DB_NOW}, ?)")).collect();
         let sql = format!(
             r#"INSERT INTO "memberships" ("created_at","involvement","room_id","updated_at","user_id") VALUES {} ON CONFLICT  DO NOTHING RETURNING "id""#,
             rows.join(", ")

@@ -150,7 +150,7 @@ mod tests {
     use crate::tests::{TestDb, id};
 
     fn memory() -> Connection {
-        Connection::open_in_memory().unwrap()
+        Connection::open_scratch().unwrap()
     }
 
     /// `MentionTestHelper#mention_attachment_for`, with an unsigned SGID.

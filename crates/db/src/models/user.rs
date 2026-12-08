@@ -9,7 +9,7 @@ use crate::error::{OptionalExt, Result};
 use crate::events::Event;
 use crate::models::{Ban, Membership, Message, Session, Webhook};
 use crate::sql::{self, CachedStatements, columns, placeholders, query_all, query_one};
-use crate::time::{SQLITE_NOW, Timestamp};
+use crate::time::{DB_NOW, Timestamp};
 
 /// `enum :role, %i[ member administrator bot ]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -213,11 +213,16 @@ impl User {
         query_all(conn, concat!("SELECT ", user_columns!(), r#" FROM "users" WHERE "users"."status" = 0"#), [], Self::from_row)
     }
 
-    /// `User.active.filtered_by(query).ordered`
+    /// `User.active.filtered_by(query).ordered`. SQLite's `LIKE`, which Rails ran, ignores ASCII
+    /// case and has no escape character: `ILIKE ... ESCAPE ''` keeps both.
     pub fn active_filtered_by_ordered(conn: &Connection, query: &str) -> Result<Vec<Self>> {
         query_all(
             conn,
-            concat!("SELECT ", user_columns!(), r#" FROM "users" WHERE "users"."status" = 0 AND (name like ?) ORDER BY LOWER(name)"#),
+            concat!(
+                "SELECT ",
+                user_columns!(),
+                r#" FROM "users" WHERE "users"."status" = 0 AND (name ILIKE ? ESCAPE '') ORDER BY LOWER(name)"#
+            ),
             [format!("%{query}%")],
             Self::from_row,
         )
@@ -624,7 +629,7 @@ fn grant_membership_to_open_rooms(tx: &mut Tx<'_>, user_id: i64) -> Result<()> {
     let room_ids: Vec<i64> =
         query_all(tx.conn(), r#"SELECT "rooms"."id" FROM "rooms" WHERE "rooms"."type" = ?"#, ["Rooms::Open"], |r| r.get(0))?;
     for room_ids in room_ids.chunks(crate::models::room::MEMBERSHIP_INSERT_BATCH) {
-        let rows: Vec<String> = room_ids.iter().map(|_| format!("({SQLITE_NOW}, ?, {SQLITE_NOW}, ?)")).collect();
+        let rows: Vec<String> = room_ids.iter().map(|_| format!("({DB_NOW}, ?, {DB_NOW}, ?)")).collect();
         let sql = format!(
             r#"INSERT INTO "memberships" ("created_at","room_id","updated_at","user_id") VALUES {} ON CONFLICT  DO NOTHING RETURNING "id""#,
             rows.join(", ")

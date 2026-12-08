@@ -273,7 +273,7 @@ pub fn insert_variant_record(conn: &Connection, blob_id: i64, variation_digest: 
         params![blob_id, variation_digest],
     ) {
         Ok(_) => Ok(Some(conn.last_insert_rowid())),
-        Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => Ok(None),
+        Err(e) if e.is_unique_violation() => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

@@ -132,7 +132,8 @@ impl Membership {
         )
     }
 
-    /// `user.memberships.visible.with_ordered_room`, each with its room.
+    /// `user.memberships.visible.with_ordered_room`, each with its room. Unnamed (direct) rooms
+    /// first, where SQLite sorts NULL.
     pub fn visible_with_ordered_room(conn: &Connection, user_id: i64) -> Result<Vec<(Self, Room)>> {
         query_all(
             conn,
@@ -141,14 +142,14 @@ impl Membership {
                 membership_columns!(),
                 ", ",
                 room_columns!(),
-                r#" FROM "memberships" INNER JOIN "rooms" ON "rooms"."id" = "memberships"."room_id" WHERE "memberships"."user_id" = ? AND "memberships"."involvement" != 'invisible' ORDER BY LOWER(rooms.name)"#
+                r#" FROM "memberships" INNER JOIN "rooms" ON "rooms"."id" = "memberships"."room_id" WHERE "memberships"."user_id" = ? AND "memberships"."involvement" != 'invisible' ORDER BY LOWER(rooms.name) NULLS FIRST"#
             ),
             [user_id],
             with_room,
         )
     }
 
-    /// `user.memberships.with_ordered_room` (invisible included).
+    /// `user.memberships.with_ordered_room` (invisible included), unnamed rooms first.
     pub fn with_ordered_room(conn: &Connection, user_id: i64) -> Result<Vec<(Self, Room)>> {
         query_all(
             conn,
@@ -157,7 +158,7 @@ impl Membership {
                 membership_columns!(),
                 ", ",
                 room_columns!(),
-                r#" FROM "memberships" INNER JOIN "rooms" ON "rooms"."id" = "memberships"."room_id" WHERE "memberships"."user_id" = ? ORDER BY LOWER(rooms.name)"#
+                r#" FROM "memberships" INNER JOIN "rooms" ON "rooms"."id" = "memberships"."room_id" WHERE "memberships"."user_id" = ? ORDER BY LOWER(rooms.name) NULLS FIRST"#
             ),
             [user_id],
             with_room,
