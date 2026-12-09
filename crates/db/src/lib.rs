@@ -6,6 +6,7 @@
 //! [`Tx`], which carries the clock, the [`EventSink`] for side effects that leave the
 //! database, and the after-commit queue.
 
+pub mod backup;
 pub mod database;
 pub mod error;
 pub mod events;
@@ -14,8 +15,6 @@ pub mod fixtures;
 pub mod models;
 pub mod rich_text;
 pub mod schema;
-#[cfg(feature = "test-support")]
-pub mod seed;
 #[cfg(feature = "test-support")]
 pub mod testing;
 pub mod time;

@@ -246,18 +246,17 @@ fn error_pages() -> ErrorPages {
 
 // --- Commands --------------------------------------------------------------------------------------
 
-const USAGE: &str = "usage: campfire [server|backup]";
+const USAGE: &str = "usage: campfire [server|backup|restore]";
 
 /// The binary's entry point.
 ///
 /// - `campfire` / `campfire server`: serve the app behind the front server, as `bin/boot` did
 ///   with Thruster in front of `bin/start-app` (see `campfire_kit::front`).
 /// - `campfire backup`: the ONCE `pre-backup` hook (`script/admin/prepare-backup`): snapshot the
-///   live database into `storage/backups/` with SQLite's online backup API.
-///
-/// The ONCE `post-restore` hook stays the reference's shell script (`hooks/post-restore`): copy
-/// `storage/backups/<env>.sqlite3` over `storage/db/<env>.sqlite3` and delete its `-wal` and
-/// `-shm` files; the next boot's `db:prepare` picks it up.
+///   live database into `storage/backups/<env>.sqlite3`, a SQLite database as the reference's
+///   backup was.
+/// - `campfire restore`: the ONCE `post-restore` hook (`hooks/post-restore`): load that file, if
+///   there is one, into the database, replacing its rows.
 pub fn run() -> anyhow::Result<()> {
     let command = std::env::args().nth(1);
     if matches!(command.as_deref(), Some("-h" | "--help")) {
@@ -274,6 +273,7 @@ pub fn run() -> anyhow::Result<()> {
             tokio::runtime::Runtime::new()?.block_on(serve(config))
         }
         Some("backup") => backup(&config),
+        Some("restore") => restore(&config),
         Some(other) => anyhow::bail!("unknown command {other:?}\n{USAGE}"),
     }
 }
@@ -330,8 +330,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `script/admin/prepare-backup`: a `pg_dump` of the live database (one consistent snapshot, in
-/// its custom format, for `pg_restore`) into `storage/backups/<env>.dump`.
+/// `script/admin/prepare-backup`: the live database, read from one snapshot, as a SQLite database
+/// at `storage/backups/<env>.sqlite3` (`campfire_db::backup::write`). Works on PostgreSQL and on
+/// ByteCaskDB's server alike, which `pg_dump` doesn't.
 pub fn backup(config: &Config) -> anyhow::Result<()> {
     let destination = config.storage.backup_file();
     if let Some(dir) = destination.parent() {
@@ -341,18 +342,24 @@ pub fn backup(config: &Config) -> anyhow::Result<()> {
     // interrupted or concurrent backup never leaves a torn file where ONCE (and `post-restore`)
     // expect the last good one. A failed one's file is deleted when `partial` drops.
     let dir = destination.parent().unwrap_or(std::path::Path::new("."));
-    let partial = tempfile::Builder::new().prefix(".backup-").suffix(".dump").tempfile_in(dir)?;
-    dump_database(&config.database_url, partial.path())?;
+    let partial = tempfile::Builder::new().prefix(".backup-").suffix(".sqlite3").tempfile_in(dir)?;
+    let conn = rusqlite::Connection::connect(&config.database_url)?;
+    campfire_db::backup::write(&conn, partial.path())?;
     partial.persist(&destination)?;
     tracing::info!(path = %destination.display(), "backup written");
     Ok(())
 }
 
-/// `pg_dump` of the database at `url` into a new file at `target`.
-fn dump_database(url: &str, target: &std::path::Path) -> anyhow::Result<()> {
-    let status =
-        std::process::Command::new("pg_dump").arg("--format=custom").arg("--file").arg(target).arg("--dbname").arg(url).status()?;
-    anyhow::ensure!(status.success(), "pg_dump failed: {status}");
+/// `hooks/post-restore`: the backup ONCE restored into `storage/backups/`, loaded into the
+/// database in one transaction (`campfire_db::backup::load`). Nothing to do without one.
+pub fn restore(config: &Config) -> anyhow::Result<()> {
+    let source = config.storage.backup_file();
+    if !source.exists() {
+        tracing::info!(path = %source.display(), "no backup to restore");
+        return Ok(());
+    }
+    campfire_db::backup::load(&config.database_url, &source)?;
+    tracing::info!(path = %source.display(), "backup restored");
     Ok(())
 }
 

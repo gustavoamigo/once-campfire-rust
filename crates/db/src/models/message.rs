@@ -75,18 +75,14 @@ const SELECT_REACHABLE: &str = concat!(
     r#" FROM "messages" INNER JOIN "rooms" ON "messages"."room_id" = "rooms"."id" INNER JOIN "memberships" ON "rooms"."id" = "memberships"."room_id""#
 );
 
-/// The full-text match, given the terms from [`match_terms`]. `plainto_tsquery` requires every
-/// word and reads none as query syntax, as quoting each word for FTS5 did (Rails passes the words
+/// The full-text match of [`search_words`]: every word, as a message id in the word index, read as
+/// a word and never as query syntax, as quoting each word for FTS5 did (Rails passes the words
 /// straight to `MATCH`, where `NOT`, `AND`, `OR` or `NEAR` in the wrong place is a syntax error, a
-/// 500). The `english` configuration stems with Porter2 where FTS5 used Porter, and also drops
-/// English stop words, so a search for only "the" finds nothing. The GIN index in `schema.sql`
-/// covers this expression.
-macro_rules! search_match {
-    () => {
-        "to_tsvector('english', idx.body) @@ plainto_tsquery('english', ?)"
-    };
+/// 500). One placeholder per word.
+fn search_matches(words: usize) -> String {
+    vec![r#""messages"."id" IN (SELECT "message_search_words"."message_id" FROM "message_search_words" WHERE "message_search_words"."word" = ?)"#; words]
+        .join(" AND ")
 }
-const MATCHES: &str = search_match!();
 
 impl Message {
     pub fn find(conn: &Connection, id: i64) -> Result<Self> {
@@ -223,41 +219,39 @@ impl Message {
 
     // Message::Searchable
 
-    /// `room.messages.search(query)`: a full-text match (see `search_match!`), in message order.
+    /// `room.messages.search(query)`: a full-text match (see [`search_matches`]), in message order.
     pub fn search_in_room(conn: &Connection, room_id: i64, query: &str) -> Result<Vec<Self>> {
-        let query = match_terms(query);
-        if query.is_empty() {
+        let words = search_words(query);
+        if words.is_empty() {
             return Ok(Vec::new());
         }
-        query_all(
-            conn,
-            concat!(
-                "SELECT ",
-                message_columns!(),
-                r#" FROM "messages" join message_search_index idx on messages.id = idx.rowid WHERE "messages"."room_id" = ? AND "#,
-                search_match!(),
-                r#" ORDER BY "messages"."created_at" ASC"#
-            ),
-            params![room_id, query],
-            Self::from_row,
-        )
+        let sql = format!(
+            r#"SELECT {} FROM "messages" WHERE "messages"."room_id" = ? AND {} ORDER BY "messages"."created_at" ASC"#,
+            message_columns!(),
+            search_matches(words.len())
+        );
+        let values = std::iter::once(rusqlite::types::Value::from(room_id)).chain(words.into_iter().map(Into::into));
+        query_all(conn, &sql, rusqlite::params_from_iter(values), Self::from_row)
     }
 
     /// `Current.user.reachable_messages.search(query).last(100)`
     pub fn search_reachable(conn: &Connection, user_id: i64, query: &str) -> Result<Vec<Self>> {
-        let query = match_terms(query);
-        if query.is_empty() {
+        let words = search_words(query);
+        if words.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(messages) = search_index_page(conn, user_id, &query)? {
+        let values: Vec<rusqlite::types::Value> =
+            std::iter::once(rusqlite::types::Value::from(user_id)).chain(words.iter().cloned().map(Into::into)).collect();
+        if let Some(messages) = search_index_page(conn, words.len(), &values)? {
             return Ok(messages);
         }
         // A sparse membership set can miss most global matches. Let the planner choose the
         // room-first plan instead of scanning the remaining inaccessible history.
         let sql = format!(
-            r#"{SELECT_REACHABLE} join message_search_index idx on messages.id = idx.rowid WHERE "memberships"."user_id" = ? AND {MATCHES} ORDER BY "messages"."id" DESC LIMIT 100"#
+            r#"{SELECT_REACHABLE} WHERE "memberships"."user_id" = ? AND {} ORDER BY "messages"."id" DESC LIMIT 100"#,
+            search_matches(words.len())
         );
-        Ok(reversed(query_all(conn, &sql, params![user_id, query], Self::from_row)?))
+        Ok(reversed(query_all(conn, &sql, rusqlite::params_from_iter(values), Self::from_row)?))
     }
 
     // Creating, updating, destroying
@@ -270,8 +264,8 @@ impl Message {
         let now = tx.now();
         let client_message_id = attributes.client_message_id.unwrap_or_else(sql::uuid);
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "messages" ("client_message_id", "created_at", "creator_id", "room_id", "updated_at") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
-            params![client_message_id, now, attributes.creator_id, attributes.room_id, now],
+            r#"INSERT INTO "messages" ("id", "client_message_id", "created_at", "creator_id", "room_id", "updated_at") VALUES (?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("messages")?, client_message_id, now, attributes.creator_id, attributes.room_id, now],
             |r| r.get(0),
         )?;
         let mut message = Self {
@@ -373,13 +367,14 @@ impl Message {
     fn create_in_index(&self, tx: &Tx<'_>) -> Result<()> {
         let body = self.plain_text_body(tx.conn(), tx.rich_text())?;
         tx.conn().execute_cached("insert into message_search_index(rowid, body) values (?, ?)", params![self.id, search_text(&body)])?;
-        Ok(())
+        index_words(tx.conn(), self.id, &body)
     }
 
     fn update_in_index(&self, tx: &Tx<'_>) -> Result<()> {
         let body = self.plain_text_body(tx.conn(), tx.rich_text())?;
         tx.conn().execute_cached("update message_search_index set body = ? where rowid = ?", params![search_text(&body), self.id])?;
-        Ok(())
+        tx.conn().execute_cached(r#"DELETE FROM "message_search_words" WHERE "message_id" = ?"#, [self.id])?;
+        index_words(tx.conn(), self.id, &body)
     }
 
     // Attributes and associations
@@ -484,6 +479,15 @@ pub fn sound_in(plain_text: &str) -> Option<&'static Sound> {
 
 fn remove_from_index(tx: &Tx<'_>, id: i64) -> Result<()> {
     tx.conn().execute_cached("delete from message_search_index where rowid = ?", [id])?;
+    tx.conn().execute_cached(r#"DELETE FROM "message_search_words" WHERE "message_id" = ?"#, [id])?;
+    Ok(())
+}
+
+/// Adds the message's [`search_words`] to the word index.
+pub(crate) fn index_words(conn: &Connection, message_id: i64, text: &str) -> Result<()> {
+    for word in search_words(text) {
+        conn.execute_cached(r#"INSERT INTO "message_search_words" ("word", "message_id") VALUES (?, ?)"#, params![word, message_id])?;
+    }
     Ok(())
 }
 
@@ -494,16 +498,17 @@ fn remove_from_index(tx: &Tx<'_>, id: i64) -> Result<()> {
 /// stamped inside their transaction.
 const SEARCH_PROBE_LIMIT: usize = 1000;
 
-pub(crate) fn search_reachable_sql() -> String {
+pub(crate) fn search_reachable_sql(words: usize) -> String {
     format!(
-        "SELECT {}, memberships.user_id IS NOT NULL AS reachable FROM messages INNER JOIN rooms ON messages.room_id = rooms.id LEFT JOIN memberships ON rooms.id = memberships.room_id AND memberships.user_id = ? JOIN message_search_index idx ON messages.id = idx.rowid WHERE {MATCHES} ORDER BY idx.rowid DESC LIMIT {SEARCH_PROBE_LIMIT}",
-        message_columns!()
+        "SELECT {}, memberships.user_id IS NOT NULL AS reachable FROM messages INNER JOIN rooms ON messages.room_id = rooms.id LEFT JOIN memberships ON rooms.id = memberships.room_id AND memberships.user_id = ? WHERE {} ORDER BY messages.id DESC LIMIT {SEARCH_PROBE_LIMIT}",
+        message_columns!(),
+        search_matches(words)
     )
 }
 
-fn search_index_page(conn: &Connection, user_id: i64, query: &str) -> Result<Option<Vec<Message>>> {
-    let mut stmt = conn.prepare_cached(&search_reachable_sql())?;
-    let mut rows = stmt.query(params![user_id, query])?;
+fn search_index_page(conn: &Connection, words: usize, values: &[rusqlite::types::Value]) -> Result<Option<Vec<Message>>> {
+    let mut stmt = conn.prepare_cached(&search_reachable_sql(words))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
     let mut messages = Vec::new();
     let mut examined = 0;
     while let Some(row) = rows.next()? {
@@ -533,16 +538,52 @@ fn reversed<T>(mut rows: Vec<T>) -> Vec<T> {
     rows
 }
 
-/// A search's words, as [`search_text`] splits them.
-fn match_terms(query: &str) -> String {
-    search_text(query)
+/// The words a text is searched by, each once, as PostgreSQL's `english` text search
+/// configuration makes them from [`search_text`]'s words: lowercased; a word with a digit in it
+/// kept as it is (the `simple` dictionary PostgreSQL gives numbers and words with numbers); any
+/// other an English stop word left out (PostgreSQL's `english.stop`, so a search for only "the"
+/// finds nothing), or else stemmed by Snowball's English stemmer (Porter2, where FTS5 used
+/// Porter). A word PostgreSQL finds too long to index (2048 bytes or more) is left out too. Done
+/// here rather than with `to_tsvector`, which ByteCaskDB's server doesn't have, so the index is a
+/// plain table both servers search alike.
+pub(crate) fn search_words(text: &str) -> Vec<String> {
+    let stemmer = rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English);
+    let mut words: Vec<String> = Vec::new();
+    for word in search_text(text).split(' ').filter(|word| !word.is_empty() && word.len() < 2048) {
+        let word = word.to_lowercase();
+        let word = if word.chars().any(|c| c.is_ascii_digit()) {
+            word
+        } else if ENGLISH_STOP_WORDS.contains(&word.as_str()) {
+            continue;
+        } else {
+            stemmer.stem(&word).into_owned()
+        };
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words
 }
+
+/// PostgreSQL's `tsearch_data/english.stop`.
+#[rustfmt::skip]
+const ENGLISH_STOP_WORDS: &[&str] = &[
+    "i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you", "your", "yours", "yourself", "yourselves", "he", "him",
+    "his", "himself", "she", "her", "hers", "herself", "it", "its", "itself", "they", "them", "their", "theirs", "themselves",
+    "what", "which", "who", "whom", "this", "that", "these", "those", "am", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "having", "do", "does", "did", "doing", "a", "an", "the", "and", "but", "if", "or", "because", "as",
+    "until", "while", "of", "at", "by", "for", "with", "about", "against", "between", "into", "through", "during", "before",
+    "after", "above", "below", "to", "from", "up", "down", "in", "out", "on", "off", "over", "under", "again", "further", "then",
+    "once", "here", "there", "when", "where", "why", "how", "all", "any", "both", "each", "few", "more", "most", "other", "some",
+    "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can", "will", "just", "don",
+    "should", "now",
+];
 
 /// `text`'s words, separated by single spaces, which is what `message_search_index.body` holds.
 /// FTS5's tokenizer took every run of letters and digits as a word and everything else as a
 /// separator; PostgreSQL's parser keeps `moon.jpg`, `example.com` or `a@b.c` whole as file, host
 /// or email tokens, which a search for `moon` would then miss. Splitting here, before either the
 /// index or the query sees the text, keeps FTS5's words.
-fn search_text(text: &str) -> String {
+pub(crate) fn search_text(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }

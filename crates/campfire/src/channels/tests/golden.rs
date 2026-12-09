@@ -321,7 +321,6 @@ async fn start_rust(fixtures: &Fixtures, database: &rusqlite::ScratchDatabase) -
                 let sql = format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), vec!["?"; columns.len()].join(", "));
                 tx.conn().execute(&sql, rusqlite::params_from_iter(row.values().map(sql_value)))?;
             }
-            campfire_db::fixtures::reset_id_sequence(tx.conn(), table)?;
         }
         Ok(())
     })

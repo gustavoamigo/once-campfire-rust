@@ -22,7 +22,7 @@ pub fn seed_dir(name: &str) -> Option<PathBuf> {
 /// while it lives (`ScratchDatabase::create_alone`).
 pub fn seed_database(seed: &Path, alone: bool) -> rusqlite::ScratchDatabase {
     let database = if alone { rusqlite::ScratchDatabase::create_alone() } else { rusqlite::ScratchDatabase::create() }.unwrap();
-    campfire_db::seed::load(database.url(), &seed.join("db/production.sqlite3")).unwrap();
+    campfire_db::backup::load(database.url(), &seed.join("db/production.sqlite3")).unwrap();
     database
 }
 

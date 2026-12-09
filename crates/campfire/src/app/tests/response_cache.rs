@@ -8,7 +8,7 @@ async fn fixture() -> Option<(Test, String, i64, i64)> {
     let name = session.user_name.clone();
     let (user, room) = test.booted.app.db.read(move |conn| {
         Ok(conn.query_row(
-            "SELECT users.id, rooms.id FROM users JOIN memberships ON memberships.user_id = users.id JOIN rooms ON rooms.id = memberships.room_id WHERE users.name = ? AND rooms.type = 'Rooms::Closed' AND EXISTS (SELECT 1 FROM messages WHERE messages.room_id = rooms.id) ORDER BY rooms.id LIMIT 1",
+            "SELECT users.id, rooms.id FROM users JOIN memberships ON memberships.user_id = users.id JOIN rooms ON rooms.id = memberships.room_id WHERE users.name = ? AND rooms.type = 'Rooms::Closed' AND rooms.id IN (SELECT room_id FROM messages) ORDER BY rooms.id LIMIT 1",
             [name], |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     }).await.unwrap();

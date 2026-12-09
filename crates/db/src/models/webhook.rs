@@ -41,8 +41,8 @@ impl Webhook {
     pub fn create(tx: &Tx<'_>, user_id: i64, url: Option<&str>) -> Result<Self> {
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "webhooks" ("created_at", "updated_at", "url", "user_id") VALUES (?, ?, ?, ?) RETURNING "id""#,
-            params![now, now, url, user_id],
+            r#"INSERT INTO "webhooks" ("id", "created_at", "updated_at", "url", "user_id") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("webhooks")?, now, now, url, user_id],
             |r| r.get(0),
         )?;
         Ok(Self { id, user_id, url: url.map(Into::into), created_at: now, updated_at: now })

@@ -243,16 +243,31 @@ async fn typing_notifications_reach_the_room_however_the_channel_is_spelled() {
 #[tokio::test]
 async fn typing_on_a_failed_subscription_leaves_the_connection_up() {
     let app = start().await;
-    let rename = |from: &'static str, to: &'static str| {
-        app.db.write(move |tx| tx.conn().execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}")).map_err(Into::into))
+    // The room lookup fails while `memberships` is gone: set aside as a copy, then created again
+    // from the schema and refilled. No `ALTER TABLE … RENAME`, which ByteCaskDB's server lacks.
+    let set_aside = || {
+        app.db.write(|tx| {
+            tx.conn().execute_batch("CREATE TABLE memberships_away AS SELECT * FROM memberships")?;
+            tx.conn().execute_batch("DROP TABLE memberships").map_err(Into::into)
+        })
+    };
+    let bring_back = || {
+        app.db.write(|tx| {
+            let schema = campfire_db::schema::SCHEMA_SQL.lines().filter(|l| l.starts_with("CREATE") && l.contains(r#" "memberships" "#));
+            for statement in schema {
+                tx.conn().execute_batch(statement)?;
+            }
+            tx.conn().execute_batch("INSERT INTO memberships SELECT * FROM memberships_away")?;
+            tx.conn().execute_batch("DROP TABLE memberships_away").map_err(Into::into)
+        })
     };
     let mut client = app.connect("jz").await;
     let typing = room_identifier("TypingNotificationsChannel", id("designers"));
 
-    rename("rooms", "rooms_away").await.unwrap();
+    set_aside().await.unwrap();
     client.subscribe(&typing).await;
     client.confirm(&identifier(json!({ "channel": "HeartbeatChannel" }))).await;
-    rename("rooms_away", "rooms").await.unwrap();
+    bring_back().await.unwrap();
 
     client.perform(&typing, json!({ "action": "start" })).await;
     client.confirm(&identifier(json!({ "channel": "ApplicationCable::Channel" }))).await;

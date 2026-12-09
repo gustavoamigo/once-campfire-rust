@@ -20,6 +20,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 use serde_yaml::Value as Yaml;
 
+use crate::backup::{insert_row, table_columns};
 use crate::error::{Error, Result};
 use crate::models::{Involvement, Role, Status, user};
 use crate::time::Timestamp;
@@ -90,15 +91,16 @@ fn resolve_enum(table: &str, column: &str, value: &str) -> Option<Value> {
 }
 
 /// Loads every `*.yml` under `dir` into `conn`, inside the caller's transaction (a
-/// `Database::write`), which checks the foreign keys when it commits.
+/// `Database::write`), with foreign keys unchecked, as Rails loads fixtures.
 pub fn load(conn: &Connection, dir: &Path, options: &Options) -> Result<Loaded> {
     let mut files = Vec::new();
     collect_yaml_files(dir, &mut files)?;
     files.sort();
 
-    // The foreign keys are DEFERRABLE (`schema.sql`) for this: rows can arrive before the rows
-    // they reference.
-    conn.execute_batch("SET CONSTRAINTS ALL DEFERRED")?;
+    // Rows can arrive before the rows they reference. On PostgreSQL this needs a superuser, as
+    // Rails' `disable_referential_integrity` does; ByteCaskDB's server doesn't enforce foreign
+    // keys, and refuses the setting.
+    conn.execute_in_transaction_if_supported("SET LOCAL session_replication_role = replica")?;
     let mut erb = Erb::new(options);
     let mut loaded = Loaded::default();
     for file in &files {
@@ -125,9 +127,6 @@ pub fn load(conn: &Connection, dir: &Path, options: &Options) -> Result<Loaded> 
             };
             labels.insert(label, id);
             insert_row(conn, &table, &row)?;
-        }
-        if columns.iter().any(|c| c == "id") {
-            reset_id_sequence(conn, &table)?;
         }
     }
     Ok(loaded)
@@ -207,31 +206,6 @@ fn yaml_to_sql(table: &str, column: &str, value: Yaml) -> Result<Value> {
 
 fn is_datetime_column(column: &str) -> bool {
     column.ends_with("_at")
-}
-
-pub(crate) fn insert_row(conn: &Connection, table: &str, row: &BTreeMap<String, Value>) -> Result<()> {
-    let columns: Vec<String> = row.keys().map(|c| format!(r#""{c}""#)).collect();
-    let sql = format!(r#"INSERT INTO "{table}" ({}) VALUES ({})"#, columns.join(", "), crate::sql::placeholders(row.len()));
-    conn.execute(&sql, rusqlite::params_from_iter(row.values()))?;
-    Ok(())
-}
-
-/// `reset_pk_sequence!`, which Rails runs after loading fixtures: the next id the table hands out
-/// follows the largest fixture id.
-pub fn reset_id_sequence(conn: &Connection, table: &str) -> Result<()> {
-    conn.query_row(&format!(r#"SELECT setval(pg_get_serial_sequence('"{table}"', 'id'), max("id")) FROM "{table}""#), [], |_| Ok(()))?;
-    Ok(())
-}
-
-pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position",
-    )?;
-    let columns = stmt.query_map([table], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    if columns.is_empty() {
-        return Err(Error::other(format!("no table {table}")));
-    }
-    Ok(columns)
 }
 
 /// `action_text/rich_texts.yml` -> `action_text_rich_texts`, `push/subscriptions.yml` ->

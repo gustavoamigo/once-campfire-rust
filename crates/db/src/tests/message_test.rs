@@ -118,20 +118,25 @@ fn search_reachable_finds_the_newest_100_matches_oldest_first() {
     assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), ids[5..]);
 }
 
-/// The matches come off the full-text index (its GIN index over the English `tsvector`) rather
-/// than from reading every message's body.
+/// The matches come off the word index (`message_search_words`, keyed by word) rather than from
+/// reading every message's words.
 #[test]
 fn search_reachable_reads_matches_off_the_full_text_index() {
     let t = TestDb::new();
     let plan = t.read(|c| {
-        c.execute_batch("SET enable_seqscan = off")?;
-        let mut stmt = c.prepare(&format!("EXPLAIN (COSTS OFF) {}", crate::models::message::search_reachable_sql()))?;
+        // ByteCaskDB's server has no planner settings or `EXPLAIN`: this is about PostgreSQL's
+        // plan.
+        if !c.execute_if_supported("SET enable_seqscan = off")? {
+            return Ok(None);
+        }
+        let mut stmt = c.prepare(&format!("EXPLAIN (COSTS OFF) {}", crate::models::message::search_reachable_sql(1)))?;
         let rows = stmt.query_map(rusqlite::params![id("kevin"), "aardvark"], |r| r.get::<_, String>(0))?;
         let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute_batch("RESET enable_seqscan")?;
-        Ok(rows.join("; "))
+        Ok(Some(rows.join("; ")))
     });
-    assert!(plan.contains("index_message_search_index_on_body"), "{plan}");
+    let Some(plan) = plan else { return };
+    assert!(plan.contains("message_search_words_pkey"), "{plan}");
 }
 
 #[test]
@@ -324,4 +329,40 @@ fn page_updated_since_is_the_newest_page_of_updated_messages_in_creation_order()
         })
         .collect();
     assert_eq!(updated_since(since), [&[older[1].id, older[2].id][..], &created].concat());
+}
+
+/// [`search_words`] makes the words PostgreSQL's `english` configuration makes of the same split
+/// text, checked where the server has `to_tsvector` (PostgreSQL, not ByteCaskDB's server).
+#[test]
+fn search_words_are_postgresql_s_english_lexemes() {
+    let conn = Connection::open_scratch().unwrap();
+    let texts = [
+        "Running runners ran quickly, generously generalizing their happiness",
+        "ponies caresses cats' agreed feed plastered motoring sing skies dying lying news",
+        "The THE a an Of only Doing NOW don't won't it's isn't",
+        "café naïve Ünïcödé ﬁnal straße ΑΘΗΝΑ Москва 東京",
+        "2026 abc123 r2d2 3rd 1st 0x1F 12,345.67 v1.2.3",
+        "moon.jpg example.com a@b.co https://x.org/path?q=1 snake_case kebab-case",
+        "generically agreement communism communication arsenal organization relativity",
+    ];
+    for text in texts {
+        let split = crate::models::message::search_text(text);
+        let lexemes = conn
+            .query_row("SELECT array_to_string(tsvector_to_array(to_tsvector('english', ?)), ' ')", [&split], |r| r.get::<_, String>(0));
+        let lexemes = match lexemes {
+            Ok(lexemes) => lexemes,
+            // ByteCaskDB's server: no `to_tsvector`.
+            Err(error)
+                if matches!(error.sqlstate(), Some(&rusqlite::SqlState::FEATURE_NOT_SUPPORTED | &rusqlite::SqlState::SYNTAX_ERROR)) =>
+            {
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let mut expected: Vec<&str> = lexemes.split(' ').filter(|w| !w.is_empty()).collect();
+        expected.sort_unstable();
+        let mut words = crate::models::message::search_words(text);
+        words.sort_unstable();
+        assert_eq!(words, expected, "{text}");
+    }
 }

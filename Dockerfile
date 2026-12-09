@@ -94,10 +94,6 @@ RUN apt-get source -qq ffmpeg=${FFMPEG_VERSION} && \
 # libvips and ffmpeg as the image, so the storage vectors' byte comparisons run rather than skip
 # (CAMPFIRE_REQUIRE_MEDIA_VECTORS turns a version mismatch into a failure).
 FROM media-base AS toolchain
-# pg_dump, which the backup test runs.
-RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y postgresql-client-17 && \
-    rm -rf /var/lib/apt/lists /var/cache/apt/archives
 COPY --from=vips /opt/vips /opt/vips
 COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 ENV LIBRARY_PATH=/opt/vips/lib \
@@ -143,14 +139,12 @@ FROM docker.io/library/debian:${DEBIAN_RELEASE}-slim
 # ca-certificates: the system CA store, for webhooks, unfurling, Web Push and the ACME directory.
 # The rest are the Debian libraries libvips and ffmpeg were built against: glib and expat, the image
 # codecs (with libde265 and dav1d as libheif's HEIC and AVIF decoders), lcms2, libexif, cgif and
-# libimagequant for GIF saving, and highway for libvips' SIMD paths. postgresql-client-17: the
-# pg_dump `prepare-backup` runs, of the server's major version.
+# libimagequant for GIF saving, and highway for libvips' SIMD paths.
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y \
       ca-certificates libglib2.0-0t64 libexpat1 libjpeg62-turbo libspng0 libpng16-16t64 \
       libwebp7 libwebpmux3 libwebpdemux2 libtiff6 libheif1 libheif-plugin-libde265 \
-      libheif-plugin-dav1d libexif12 liblcms2-2 libcgif0 libimagequant0 libhwy1t64 libdav1d7 \
-      postgresql-client-17 && \
+      libheif-plugin-dav1d libexif12 liblcms2-2 libcgif0 libimagequant0 libhwy1t64 libdav1d7 && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
 COPY --from=media / /
@@ -185,14 +179,18 @@ EOF
 RUN mkdir -p /rails/storage/db /rails/storage/files /rails/storage/backups && \
     chown -R 1000:1000 /rails
 
-# ONCE backup/restore hooks. pre-backup is script/admin/prepare-backup (`campfire backup`);
-# post-restore is the reference's own script.
+# ONCE backup/restore hooks: script/admin/prepare-backup (`campfire backup`) and
+# hooks/post-restore (`campfire restore`).
 COPY --chmod=755 <<'EOF' /hooks/pre-backup
 #!/bin/bash
 cd /rails
 exec /usr/local/bin/campfire backup
 EOF
-COPY --chmod=755 reference/hooks/post-restore /hooks/post-restore
+COPY --chmod=755 <<'EOF' /hooks/post-restore
+#!/bin/bash
+cd /rails
+exec /usr/local/bin/campfire restore
+EOF
 
 USER 1000:1000
 

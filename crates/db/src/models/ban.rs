@@ -43,8 +43,8 @@ impl Ban {
         Self::validate(ip_address).into_result()?;
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "bans" ("created_at", "ip_address", "updated_at", "user_id") VALUES (?, ?, ?, ?) RETURNING "id""#,
-            params![now, ip_address, now, user_id],
+            r#"INSERT INTO "bans" ("id", "created_at", "ip_address", "updated_at", "user_id") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("bans")?, now, ip_address, now, user_id],
             |r| r.get(0),
         )?;
         Ok(Self { id, user_id, ip_address: ip_address.into(), created_at: now, updated_at: now })

@@ -46,8 +46,8 @@ impl Blob {
     pub fn create(tx: &Tx<'_>, blob: &Blob) -> Result<Self> {
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "active_storage_blobs" ("byte_size", "checksum", "content_type", "created_at", "filename", "key", "metadata", "service_name") VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
-            params![blob.byte_size, blob.checksum, blob.content_type, now, blob.filename, blob.key, blob.metadata, blob.service_name],
+            r#"INSERT INTO "active_storage_blobs" ("id", "byte_size", "checksum", "content_type", "created_at", "filename", "key", "metadata", "service_name") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("active_storage_blobs")?, blob.byte_size, blob.checksum, blob.content_type, now, blob.filename, blob.key, blob.metadata, blob.service_name],
             |r| r.get(0),
         )?;
         Ok(Self { id, created_at: now, ..blob.clone() })
@@ -89,8 +89,8 @@ impl Attachment {
     pub fn create(tx: &Tx<'_>, record_type: &str, record_id: i64, name: &str, blob_id: i64) -> Result<Self> {
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "active_storage_attachments" ("blob_id", "created_at", "name", "record_id", "record_type") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
-            params![blob_id, now, name, record_id, record_type],
+            r#"INSERT INTO "active_storage_attachments" ("id", "blob_id", "created_at", "name", "record_id", "record_type") VALUES (?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("active_storage_attachments")?, blob_id, now, name, record_id, record_type],
             |r| r.get(0),
         )?;
         Ok(Self { id, name: name.into(), record_type: record_type.into(), record_id, blob_id, created_at: now })

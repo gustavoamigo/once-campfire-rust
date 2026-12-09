@@ -162,12 +162,9 @@ fn timestamps_are_written_like_active_record() {
     t.clock.travel_to(Timestamp::parse_db("2026-09-26 12:34:56.123456").unwrap().jiff());
     let attributes = NewMessage { room_id: id("hq"), creator_id: id("david"), body: Some("x".into()), ..Default::default() };
     let message = t.write(move |tx| Message::create(tx, attributes));
-    let (created_at, typeof_created): (String, String) = t.read(|c| {
-        Ok(c.query_row("SELECT created_at, pg_typeof(created_at)::text FROM messages WHERE id = ?", [message.id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?)
-    });
-    assert_eq!((created_at.as_str(), typeof_created.as_str()), ("2026-09-26 12:34:56.123456", "timestamp without time zone"));
+    // `created_at` is a `timestamp` column (`schema.sql`), read back as Rails' text.
+    let created_at: String = t.read(|c| Ok(c.query_row("SELECT created_at FROM messages WHERE id = ?", [message.id], |r| r.get(0))?));
+    assert_eq!(created_at, "2026-09-26 12:34:56.123456");
 
     t.clock.travel_to(Timestamp::parse_db("2026-09-26 12:00:00").unwrap().jiff());
     let attributes = NewMessage { room_id: id("hq"), creator_id: id("david"), body: Some("y".into()), ..Default::default() };

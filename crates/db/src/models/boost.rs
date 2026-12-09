@@ -73,8 +73,8 @@ impl Boost {
     pub fn create(tx: &mut Tx<'_>, message_id: i64, booster_id: i64, content: &str) -> Result<Self> {
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "boosts" ("booster_id", "content", "created_at", "message_id", "updated_at") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
-            params![booster_id, content, now, message_id, now],
+            r#"INSERT INTO "boosts" ("id", "booster_id", "content", "created_at", "message_id", "updated_at") VALUES (?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("boosts")?, booster_id, content, now, message_id, now],
             |r| r.get(0),
         )?;
         Message::find(tx.conn(), message_id)?.touch(tx)?;

@@ -82,7 +82,9 @@ Tests need a PostgreSQL server where they may create and drop databases:
 `CAMPFIRE_TEST_DATABASE_URL` is its connection string (default
 `host=127.0.0.1 user=postgres dbname=postgres`), and each test gets a scratch database of its own.
 The role must be a superuser, because a seed loads with foreign keys unchecked, as Rails loads
-it. `pg_dump` on the `PATH` must be of the server's major version.
+it.
+To run the tests on ByteCaskDB instead, set `CAMPFIRE_TEST_SQL_LAYER_SERVER` to the path of its
+`sql_layer_server`: each scratch database is then a server of its own over a temporary directory.
 Seed generation and parity checks need Docker. A seed is the SQLite database the Rails reference
 writes; the integration tests copy its rows into their scratch database. Tests without the seed
 skip app integration tests.
@@ -104,18 +106,24 @@ behavior changes and compatibility limits are listed below.
 
 - **PostgreSQL:** the database is PostgreSQL 17 (`DATABASE_URL`, a libpq connection string or
   URL; default `host=localhost dbname=campfire_<RAILS_ENV>`). The schema is `db/schema.rb` in the
-  PostgreSQL adapter's types, with identity ids and deferrable foreign keys. Models keep
+  PostgreSQL adapter's types, written to run on [ByteCaskDB](https://github.com/gustavoamigo/bytecaskdb)'s
+  PostgreSQL-compatible server too: an insert names its id, one past the table's largest, as
+  SQLite chose it, rather than taking it from a sequence; references to ids are `bigint`; and
+  foreign keys aren't deferrable. Models keep
   rusqlite's API through [`crates/pg`](crates/pg), which serves it on `tokio-postgres`.
-  `prepare-backup` writes a `pg_dump` archive, `storage/backups/<env>.dump`. Sort the database's
+  `prepare-backup` writes the database as a SQLite file, `storage/backups/<env>.sqlite3`, as the
+  reference's backup was, and `post-restore` loads it back (with foreign keys unchecked, so the
+  role must be a superuser on PostgreSQL). Sort the database's
   text in byte order, as SQLite did, by creating it with the `C` or `C.UTF-8` collation.
   Column lengths are enforced, as SQLite didn't: a boost is 16 characters at most. The response
   cache's commit check, `pg_current_snapshot()`, sees every database on the server, so another
   database's commits empty it too: never stale, but fewer hits on a shared server.
-- **Search on PostgreSQL:** a GIN-indexed `tsvector` with the `english` configuration replaces
-  FTS5. Words are split at every non-letter, non-digit character, as FTS5 did (the index holds
-  the split words, `red png` for `red.png`), and stemmed by
-  Snowball's English stemmer (Porter2, where FTS5 used Porter); English stop words (`the`,
-  `and`, ...) never match.
+- **Search:** a table of each message's words replaces FTS5, the words made as PostgreSQL's
+  `english` text search configuration makes them: split at every non-letter, non-digit
+  character, as FTS5 did (`message_search_index` holds the split text, `red png` for
+  `red.png`), lowercased and stemmed by Snowball's English stemmer (Porter2, where FTS5 used
+  Porter); English stop words (`the`, `and`, ...) never match. The app stems in Rust, so search
+  runs alike on PostgreSQL and on ByteCaskDB, which has no `tsvector`.
 - **SQLite semantics kept:** user filtering matches names with `ILIKE`, case-insensitively as
   SQLite's `LIKE` did (now beyond ASCII too), with no escape character. Unnamed rooms sort first.
   Rows `insert_all` stamps carry microseconds rather than SQLite's milliseconds.

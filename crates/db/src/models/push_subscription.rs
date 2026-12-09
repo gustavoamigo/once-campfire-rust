@@ -102,8 +102,8 @@ impl PushSubscription {
         subscription.validate(resolve).into_result()?;
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "push_subscriptions" ("auth_key", "created_at", "endpoint", "p256dh_key", "updated_at", "user_agent", "user_id") VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
-            params![subscription.auth_key, now, subscription.endpoint, subscription.p256dh_key, now, subscription.user_agent, subscription.user_id],
+            r#"INSERT INTO "push_subscriptions" ("id", "auth_key", "created_at", "endpoint", "p256dh_key", "updated_at", "user_agent", "user_id") VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("push_subscriptions")?, subscription.auth_key, now, subscription.endpoint, subscription.p256dh_key, now, subscription.user_agent, subscription.user_id],
             |r| r.get(0),
         )?;
         Ok(Self { id, created_at: now, updated_at: now, ..subscription.clone() })

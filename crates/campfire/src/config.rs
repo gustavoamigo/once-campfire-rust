@@ -70,14 +70,14 @@ pub struct StoragePaths {
     pub files: PathBuf,
     /// `storage/backups`
     pub backups: PathBuf,
-    /// The backup's file name, `<env>.dump`.
+    /// The backup's file name, `<env>.sqlite3`.
     backup_name: String,
 }
 
 impl StoragePaths {
     pub fn new(root: impl Into<PathBuf>, environment: &str) -> Self {
         let root = root.into();
-        Self { files: root.join("files"), backups: root.join("backups"), backup_name: format!("{environment}.dump") }
+        Self { files: root.join("files"), backups: root.join("backups"), backup_name: format!("{environment}.sqlite3") }
     }
 
     /// `config/initializers/storage_paths.rb`: `storage/files` exists after boot.
@@ -85,8 +85,8 @@ impl StoragePaths {
         std::fs::create_dir_all(&self.files)
     }
 
-    /// Where `prepare-backup` writes the snapshot: `storage/backups/<env>.dump`, a `pg_dump`
-    /// archive.
+    /// Where `prepare-backup` writes the snapshot and `post-restore` reads it:
+    /// `storage/backups/<env>.sqlite3`, a SQLite database.
     pub fn backup_file(&self) -> PathBuf {
         self.backups.join(&self.backup_name)
     }
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(config.git_revision, None);
         assert_eq!(config.database_url, "host=localhost dbname=campfire_production");
         assert_eq!(config.storage.files, PathBuf::from("storage/files"));
-        assert_eq!(config.storage.backup_file(), PathBuf::from("storage/backups/production.dump"));
+        assert_eq!(config.storage.backup_file(), PathBuf::from("storage/backups/production.sqlite3"));
         assert_eq!(config.fragment_cache_bytes, 32 * 1024 * 1024);
         assert_eq!(config.response_cache_bytes, 64 * 1024 * 1024);
     }
@@ -243,6 +243,6 @@ mod tests {
         .unwrap();
         assert_eq!(config.database_url, "postgres://campfire@db/campfire");
         assert_eq!(config.storage.files, PathBuf::from("/seed/storage"));
-        assert_eq!(config.storage.backup_file(), PathBuf::from("/rails/storage/backups/production.dump"));
+        assert_eq!(config.storage.backup_file(), PathBuf::from("/rails/storage/backups/production.sqlite3"));
     }
 }
