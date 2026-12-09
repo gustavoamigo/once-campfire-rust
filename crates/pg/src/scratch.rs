@@ -100,25 +100,42 @@ impl ScratchDatabase {
 
     fn start_layer(binary: &str, name: String, alone: bool) -> Result<Self> {
         let dir = std::env::temp_dir().join(&name);
-        // A free port: the kernel's pick for a listener closed right away.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(io_error)?.port();
-        let child = std::process::Command::new(binary)
-            .arg("--dir")
-            .arg(&dir)
-            .args(["--listen", &format!("127.0.0.1:{port}"), "--database", &name])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .map_err(io_error)?;
-        let url = format!("host=127.0.0.1 port={port} user=campfire dbname={name}");
-        let database = Self { name, server: String::new(), url, alone, layer: Some(LayerServer { child, dir }) };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            if std::time::Instant::now() > deadline {
-                return Err(io_error(std::io::Error::other(format!("{binary} did not listen on port {port}"))));
+        // A free port is the kernel's pick for a listener closed right away, so another test's
+        // server can take it first. Then this server exits for want of the port, and the wait
+        // below would find the other one listening: a server that exited is started again.
+        for _ in 0..10 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(io_error)?.port();
+            let mut child = std::process::Command::new(binary)
+                .arg("--dir")
+                .arg(&dir)
+                .args(["--listen", &format!("127.0.0.1:{port}"), "--database", &name])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .map_err(io_error)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let listening = loop {
+                if child.try_wait().map_err(io_error)?.is_some() {
+                    break false;
+                }
+                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    // Listening, unless that was another server and this one is exiting.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    break child.try_wait().map_err(io_error)?.is_none();
+                }
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    return Err(io_error(std::io::Error::other(format!("{binary} did not listen on port {port}"))));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            if listening {
+                let url = format!("host=127.0.0.1 port={port} user=campfire dbname={name}");
+                return Ok(Self { name, server: String::new(), url, alone, layer: Some(LayerServer { child, dir }) });
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        Ok(database)
+        Err(io_error(std::io::Error::other(format!("{binary} exited before it listened, ten times"))))
     }
 
     pub fn url(&self) -> &str {
