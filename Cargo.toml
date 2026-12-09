@@ -42,6 +42,8 @@ serde_yaml   = "0.9"
 # served on PostgreSQL (tokio-postgres) by crates/pg, which every crate depends on under rusqlite's name.
 rusqlite     = { package = "campfire_pg", path = "crates/pg" }
 tokio-postgres = "0.7"
+# Snowball's English stemmer, which PostgreSQL's `english` text search configuration uses.
+rust-stemmers = "1.2"
 # SQLite itself, only to read the parity seeds the reference Rails app writes (`campfire_db::seed`).
 sqlite       = { package = "rusqlite", version = "0.40", default-features = false, features = ["bundled"] }
 askama       = "0.14"

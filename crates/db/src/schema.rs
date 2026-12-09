@@ -5,14 +5,14 @@
 //! `integer`, `t.bigint` and ids are `bigint`, `t.datetime` is `timestamp` (microseconds, UTC,
 //! without a zone, as Rails writes it), `t.string` is `character varying`. It is written to run
 //! on ByteCaskDB's server as well as on PostgreSQL, so it differs from what the adapter would make
-//! in four ways: ids are plain `bigint` keys that inserts name, as SQLite assigned them
+//! in three ways: ids are plain `bigint` keys that inserts name, as SQLite assigned them
 //! (`Connection::next_rowid`), rather than `bigserial`; references to them (`*_id`, `integer` in
 //! `schema.rb`) are `bigint` too, since ByteCaskDB's server joins columns of one type only;
-//! `accounts.settings` is `text`, not `json`; and the GIN index is [`SEARCH_INDEX`], made only
-//! where the server has GIN.
+//! and `accounts.settings` is `text`, not `json`.
 //! FTS5's `message_search_index` is a table of the same two columns, `rowid` and `body` (the
-//! message's words, as FTS5 split them), searched with `to_tsvector('english', body)`
-//! (see `models/message.rs`). Columns are in
+//! message's words, as FTS5 split them). It is searched through `message_search_words`, each
+//! message's words as PostgreSQL's `english` configuration stems them, made in Rust
+//! (`models/message.rs`, `search_words`). Columns are in
 //! alphabetical order, as a fresh `db:prepare` loads them. All queries in this crate name their columns, so both work: most read them
 //! by name, and the hot models (`sql::columns!`) select a list of them and read by position in
 //! that list, never by position over `*`.
@@ -47,11 +47,6 @@ pub const MIGRATION_VERSIONS: &[&str] = &[
 
 /// SHA1 of `reference/db/schema.rb`, which `db:schema:load` records in `ar_internal_metadata`.
 pub const SCHEMA_SHA1: &str = "f75da8dad38bfb179ffd757bd7a7c2b3f818bc29";
-
-/// The search index: GIN over the words of each message. Made with the schema where the server
-/// supports it; ByteCaskDB's server has no GIN, and searches the table without an index.
-pub const SEARCH_INDEX: &str =
-    r#"CREATE INDEX "index_message_search_index_on_body" ON "message_search_index" USING gin (to_tsvector('english', "body"))"#;
 
 /// Indexes this app adds to the Rails schema, created with it. Additive only, so the database
 /// still works with the Rails image.
@@ -119,7 +114,6 @@ fn load_schema(conn: &mut Connection, environment: &str, clock: &dyn Clock) -> R
     for addition in ADDITIONS {
         tx.execute_batch(addition)?;
     }
-    tx.execute_in_transaction_if_supported(SEARCH_INDEX)?;
 
     // `assume_migrated_upto_version` inserts the current version, then the rest newest first.
     for version in MIGRATION_VERSIONS.iter().rev() {
@@ -194,15 +188,6 @@ mod tests {
         assert_eq!(latest, "20251212154340");
         let sha: String = conn.query_row("SELECT value FROM ar_internal_metadata WHERE key = 'schema_sha1'", [], |r| r.get(0)).unwrap();
         assert_eq!(sha, SCHEMA_SHA1);
-        conn.execute("INSERT INTO message_search_index(rowid, body) VALUES (1, 'running dogs')", []).unwrap();
-        let hit: i64 = conn
-            .query_row(
-                "SELECT rowid FROM message_search_index WHERE to_tsvector('english', body) @@ to_tsquery('english', 'run')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(hit, 1, "English stemming");
     }
 
     /// The plan PostgreSQL picks when it may not scan a whole table (nor, with `sorts: false`,

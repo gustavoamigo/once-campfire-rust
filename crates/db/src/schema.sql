@@ -38,5 +38,7 @@ CREATE INDEX "index_sessions_on_user_id" ON "sessions" ("user_id");
 CREATE TABLE "webhooks" ("id" bigint PRIMARY KEY, "created_at" timestamp NOT NULL, "updated_at" timestamp NOT NULL, "url" character varying, "user_id" bigint NOT NULL, CONSTRAINT "fk_rails_51bf96d3bc" FOREIGN KEY ("user_id") REFERENCES "users" ("id"));
 CREATE INDEX "index_webhooks_on_user_id" ON "webhooks" ("user_id");
 CREATE TABLE "message_search_index" ("rowid" bigint PRIMARY KEY, "body" text);
+CREATE TABLE "message_search_words" ("word" character varying NOT NULL, "message_id" bigint NOT NULL, PRIMARY KEY ("word", "message_id"));
+CREATE INDEX "index_message_search_words_on_message_id" ON "message_search_words" ("message_id");
 CREATE TABLE "schema_migrations" ("version" character varying NOT NULL PRIMARY KEY);
 CREATE TABLE "ar_internal_metadata" ("key" character varying NOT NULL PRIMARY KEY, "value" character varying, "created_at" timestamp NOT NULL, "updated_at" timestamp NOT NULL);

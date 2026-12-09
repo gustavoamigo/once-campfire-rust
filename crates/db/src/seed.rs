@@ -45,6 +45,13 @@ pub fn load(url: &str, sqlite: &Path) -> Result<()> {
             insert_row(&tx, &table, &row)?;
         }
     }
+    // The word index isn't in a seed (FTS5 kept its words itself): made from the copied bodies.
+    let bodies: Vec<(i64, String)> = crate::query_all(&tx, r#"SELECT "rowid", "body" FROM "message_search_index""#, [], |r| {
+        Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+    })?;
+    for (message_id, body) in bodies {
+        crate::models::message::index_words(&tx, message_id, &body)?;
+    }
     tx.commit()?;
     Ok(())
 }

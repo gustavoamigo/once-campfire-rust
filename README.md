@@ -116,11 +116,12 @@ behavior changes and compatibility limits are listed below.
   Column lengths are enforced, as SQLite didn't: a boost is 16 characters at most. The response
   cache's commit check, `pg_current_snapshot()`, sees every database on the server, so another
   database's commits empty it too: never stale, but fewer hits on a shared server.
-- **Search on PostgreSQL:** a GIN-indexed `tsvector` with the `english` configuration replaces
-  FTS5. Words are split at every non-letter, non-digit character, as FTS5 did (the index holds
-  the split words, `red png` for `red.png`), and stemmed by
-  Snowball's English stemmer (Porter2, where FTS5 used Porter); English stop words (`the`,
-  `and`, ...) never match.
+- **Search:** a table of each message's words replaces FTS5, the words made as PostgreSQL's
+  `english` text search configuration makes them: split at every non-letter, non-digit
+  character, as FTS5 did (`message_search_index` holds the split text, `red png` for
+  `red.png`), lowercased and stemmed by Snowball's English stemmer (Porter2, where FTS5 used
+  Porter); English stop words (`the`, `and`, ...) never match. The app stems in Rust, so search
+  runs alike on PostgreSQL and on ByteCaskDB, which has no `tsvector`.
 - **SQLite semantics kept:** user filtering matches names with `ILIKE`, case-insensitively as
   SQLite's `LIKE` did (now beyond ASCII too), with no escape character. Unnamed rooms sort first.
   Rows `insert_all` stamps carry microseconds rather than SQLite's milliseconds.
