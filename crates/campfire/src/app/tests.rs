@@ -474,20 +474,37 @@ async fn cable_handshake_with_a_rails_session_cookie() {
 }
 
 #[tokio::test]
-async fn backup_snapshots_the_live_database() {
+async fn backup_snapshots_the_live_database_and_restore_loads_it() {
     let Some(test) = boot_seeded().await else { return };
     let config = &test.booted.app.config;
     backup(config).unwrap();
-    // A `pg_dump` custom-format archive, which names its tables in its table of contents.
-    let archive = std::fs::read(config.storage.backup_file()).unwrap();
-    assert!(archive.starts_with(b"PGDMP"), "not a pg_dump archive");
-    assert!(archive.windows(b"users".len()).any(|w| w == b"users"));
+    // A SQLite database, as the reference's backup was, with every row of the live one.
+    let file = config.storage.backup_file();
+    assert!(std::fs::read(&file).unwrap().starts_with(b"SQLite format 3\0"), "not a SQLite database");
+    let count = |sql: &'static str| {
+        let conn = rusqlite::Connection::connect(&config.database_url).unwrap();
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let live = (count("SELECT count(*) FROM users"), count("SELECT count(*) FROM messages"));
+    let saved = sqlite::Connection::open(&file).unwrap();
+    let in_file = |sql: &str| saved.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((in_file("SELECT count(*) FROM users"), in_file("SELECT count(*) FROM messages")), live);
     let leftovers: Vec<_> = std::fs::read_dir(&config.storage.backups)
         .unwrap()
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(".backup-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Restored over rows written since, the database holds the backup's rows again.
+    let conn = rusqlite::Connection::connect(&config.database_url).unwrap();
+    conn.execute_batch("UPDATE users SET name = 'Changed'").unwrap();
+    restore(config).unwrap();
+    assert_eq!((count("SELECT count(*) FROM users"), count("SELECT count(*) FROM messages")), live);
+    assert_eq!(count("SELECT count(*) FROM users WHERE name = 'Changed'"), 0);
+    let words = count("SELECT count(*) FROM message_search_words");
+    assert!(words > 0);
+    assert_eq!(in_file("SELECT count(*) FROM message_search_words"), words);
 }
 
 #[tokio::test]

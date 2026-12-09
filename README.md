@@ -82,7 +82,7 @@ Tests need a PostgreSQL server where they may create and drop databases:
 `CAMPFIRE_TEST_DATABASE_URL` is its connection string (default
 `host=127.0.0.1 user=postgres dbname=postgres`), and each test gets a scratch database of its own.
 The role must be a superuser, because a seed loads with foreign keys unchecked, as Rails loads
-it. `pg_dump` on the `PATH` must be of the server's major version.
+it.
 To run the tests on ByteCaskDB instead, set `CAMPFIRE_TEST_SQL_LAYER_SERVER` to the path of its
 `sql_layer_server`: each scratch database is then a server of its own over a temporary directory.
 Seed generation and parity checks need Docker. A seed is the SQLite database the Rails reference
@@ -111,7 +111,9 @@ behavior changes and compatibility limits are listed below.
   SQLite chose it, rather than taking it from a sequence; references to ids are `bigint`; and
   foreign keys aren't deferrable. Models keep
   rusqlite's API through [`crates/pg`](crates/pg), which serves it on `tokio-postgres`.
-  `prepare-backup` writes a `pg_dump` archive, `storage/backups/<env>.dump`. Sort the database's
+  `prepare-backup` writes the database as a SQLite file, `storage/backups/<env>.sqlite3`, as the
+  reference's backup was, and `post-restore` loads it back (with foreign keys unchecked, so the
+  role must be a superuser on PostgreSQL). Sort the database's
   text in byte order, as SQLite did, by creating it with the `C` or `C.UTF-8` collation.
   Column lengths are enforced, as SQLite didn't: a boost is 16 characters at most. The response
   cache's commit check, `pg_current_snapshot()`, sees every database on the server, so another

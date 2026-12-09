@@ -369,6 +369,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "ruby_compat",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "serde",

@@ -20,6 +20,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 use serde_yaml::Value as Yaml;
 
+use crate::backup::{insert_row, table_columns};
 use crate::error::{Error, Result};
 use crate::models::{Involvement, Role, Status, user};
 use crate::time::Timestamp;
@@ -205,20 +206,6 @@ fn yaml_to_sql(table: &str, column: &str, value: Yaml) -> Result<Value> {
 
 fn is_datetime_column(column: &str) -> bool {
     column.ends_with("_at")
-}
-
-pub(crate) fn insert_row(conn: &Connection, table: &str, row: &BTreeMap<String, Value>) -> Result<()> {
-    let columns: Vec<String> = row.keys().map(|c| format!(r#""{c}""#)).collect();
-    let sql = format!(r#"INSERT INTO "{table}" ({}) VALUES ({})"#, columns.join(", "), crate::sql::placeholders(row.len()));
-    conn.execute(&sql, rusqlite::params_from_iter(row.values()))?;
-    Ok(())
-}
-
-/// The table's columns, in order, as a statement over `*` describes them: ByteCaskDB's server
-/// has no `information_schema`.
-pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
-    let stmt = conn.prepare(&format!(r#"SELECT * FROM "{table}" LIMIT 0"#))?;
-    Ok(stmt.column_names().into_iter().map(str::to_owned).collect())
 }
 
 /// `action_text/rich_texts.yml` -> `action_text_rich_texts`, `push/subscriptions.yml` ->
