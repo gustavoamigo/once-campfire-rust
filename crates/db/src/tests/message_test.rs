@@ -124,13 +124,18 @@ fn search_reachable_finds_the_newest_100_matches_oldest_first() {
 fn search_reachable_reads_matches_off_the_full_text_index() {
     let t = TestDb::new();
     let plan = t.read(|c| {
-        c.execute_batch("SET enable_seqscan = off")?;
+        // ByteCaskDB's server has no planner settings, `EXPLAIN` or GIN: this is about
+        // PostgreSQL's plan.
+        if !c.execute_if_supported("SET enable_seqscan = off")? {
+            return Ok(None);
+        }
         let mut stmt = c.prepare(&format!("EXPLAIN (COSTS OFF) {}", crate::models::message::search_reachable_sql()))?;
         let rows = stmt.query_map(rusqlite::params![id("kevin"), "aardvark"], |r| r.get::<_, String>(0))?;
         let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute_batch("RESET enable_seqscan")?;
-        Ok(rows.join("; "))
+        Ok(Some(rows.join("; ")))
     });
+    let Some(plan) = plan else { return };
     assert!(plan.contains("index_message_search_index_on_body"), "{plan}");
 }
 

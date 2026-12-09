@@ -12,7 +12,11 @@ faster or better.
   PostgreSQL, so an install's SQLite database doesn't carry over.
 - Tests need PostgreSQL: `CAMPFIRE_TEST_DATABASE_URL` names a server and a superuser role that
   may create databases (see `crates/pg/src/scratch.rs`). Seeds stay SQLite, the reference's
-  output; `campfire_db::seed` copies one into a test's database.
+  output; `campfire_db::seed` copies one into a test's database. With
+  `CAMPFIRE_TEST_SQL_LAYER_SERVER` set to ByteCaskDB's `sql_layer_server`, tests run on it instead.
+- SQL must run on both PostgreSQL and ByteCaskDB's server: one statement per query, inserts that
+  name their id (`Connection::next_rowid`), no `information_schema` or `pg_catalog`. A statement
+  only PostgreSQL needs goes through `Connection::execute_if_supported`.
 - List every deliberate divergence under "Known differences" in `README.md`, and update the tests
   and parity masks it affects.
 - Port-owned frontend changes go in `crates/assets/overrides/`, which shadows the reference's assets

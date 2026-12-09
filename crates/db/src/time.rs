@@ -4,7 +4,7 @@
 //! `".%06d"` microseconds only when the microseconds are non-zero
 //! (`ActiveRecord::ConnectionAdapters::Quoting#quoted_date`). Values are truncated, not
 //! rounded, to microseconds on assignment (`ActiveModel::Type::Helpers::TimeValue`).
-//! PostgreSQL's `timestamp(6)` columns take that text as it is, and `campfire_pg` reads them back
+//! `timestamp` columns take that text as it is, and `campfire_pg` reads them back
 //! in the same form. `insert_all` instead lets the database stamp rows; see [`DB_NOW`].
 
 use std::fmt;

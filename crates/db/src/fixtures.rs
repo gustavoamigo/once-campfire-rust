@@ -90,15 +90,16 @@ fn resolve_enum(table: &str, column: &str, value: &str) -> Option<Value> {
 }
 
 /// Loads every `*.yml` under `dir` into `conn`, inside the caller's transaction (a
-/// `Database::write`), which checks the foreign keys when it commits.
+/// `Database::write`), with foreign keys unchecked, as Rails loads fixtures.
 pub fn load(conn: &Connection, dir: &Path, options: &Options) -> Result<Loaded> {
     let mut files = Vec::new();
     collect_yaml_files(dir, &mut files)?;
     files.sort();
 
-    // The foreign keys are DEFERRABLE (`schema.sql`) for this: rows can arrive before the rows
-    // they reference.
-    conn.execute_batch("SET CONSTRAINTS ALL DEFERRED")?;
+    // Rows can arrive before the rows they reference. On PostgreSQL this needs a superuser, as
+    // Rails' `disable_referential_integrity` does; ByteCaskDB's server doesn't enforce foreign
+    // keys, and refuses the setting.
+    conn.execute_in_transaction_if_supported("SET LOCAL session_replication_role = replica")?;
     let mut erb = Erb::new(options);
     let mut loaded = Loaded::default();
     for file in &files {
@@ -125,9 +126,6 @@ pub fn load(conn: &Connection, dir: &Path, options: &Options) -> Result<Loaded> 
             };
             labels.insert(label, id);
             insert_row(conn, &table, &row)?;
-        }
-        if columns.iter().any(|c| c == "id") {
-            reset_id_sequence(conn, &table)?;
         }
     }
     Ok(loaded)
@@ -216,22 +214,11 @@ pub(crate) fn insert_row(conn: &Connection, table: &str, row: &BTreeMap<String, 
     Ok(())
 }
 
-/// `reset_pk_sequence!`, which Rails runs after loading fixtures: the next id the table hands out
-/// follows the largest fixture id.
-pub fn reset_id_sequence(conn: &Connection, table: &str) -> Result<()> {
-    conn.query_row(&format!(r#"SELECT setval(pg_get_serial_sequence('"{table}"', 'id'), max("id")) FROM "{table}""#), [], |_| Ok(()))?;
-    Ok(())
-}
-
+/// The table's columns, in order, as a statement over `*` describes them: ByteCaskDB's server
+/// has no `information_schema`.
 pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position",
-    )?;
-    let columns = stmt.query_map([table], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    if columns.is_empty() {
-        return Err(Error::other(format!("no table {table}")));
-    }
-    Ok(columns)
+    let stmt = conn.prepare(&format!(r#"SELECT * FROM "{table}" LIMIT 0"#))?;
+    Ok(stmt.column_names().into_iter().map(str::to_owned).collect())
 }
 
 /// `action_text/rich_texts.yml` -> `action_text_rich_texts`, `push/subscriptions.yml` ->

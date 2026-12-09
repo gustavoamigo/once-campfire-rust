@@ -689,9 +689,8 @@ mod tests {
         assert!(matches!(panicked, Err(Error::WriterGone)), "{panicked:?}");
 
         db.write_blocking(|tx| Ok(tx.conn().execute("INSERT INTO things VALUES (2)", [])?)).unwrap();
-        let ids =
-            db.read_blocking(|conn| Ok(conn.query_row("SELECT string_agg(id::text, ',') FROM things", [], |r| r.get::<_, String>(0))?));
-        assert_eq!(ids.unwrap(), "2");
+        let ids = db.read_blocking(|conn| crate::query_all(conn, "SELECT id FROM things", [], |r| r.get::<_, i64>(0)));
+        assert_eq!(ids.unwrap(), [2]);
     }
 
     #[tokio::test]

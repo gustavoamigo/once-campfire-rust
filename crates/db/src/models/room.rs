@@ -163,8 +163,8 @@ impl Room {
     pub fn create(tx: &mut Tx<'_>, room_type: RoomType, name: Option<&str>, creator_id: i64) -> Result<Self> {
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "rooms" ("created_at", "creator_id", "name", "type", "updated_at") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
-            params![now, creator_id, name, room_type, now],
+            r#"INSERT INTO "rooms" ("id", "created_at", "creator_id", "name", "type", "updated_at") VALUES (?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("rooms")?, now, creator_id, name, room_type, now],
             |r| r.get(0),
         )?;
         if room_type == RoomType::Open {
@@ -383,13 +383,16 @@ impl Room {
 fn insert_memberships(tx: &Tx<'_>, room_id: i64, involvement: &str, user_ids: &[i64]) -> Result<()> {
     // In batches: SQLite binds at most 32,766 variables per statement, 3 per row here.
     for user_ids in user_ids.chunks(MEMBERSHIP_INSERT_BATCH) {
-        let rows: Vec<String> = user_ids.iter().map(|_| format!("({DB_NOW}, ?, ?, {DB_NOW}, ?)")).collect();
+        let rows: Vec<String> = user_ids.iter().map(|_| format!("(?, {DB_NOW}, ?, ?, {DB_NOW}, ?)")).collect();
         let sql = format!(
-            r#"INSERT INTO "memberships" ("created_at","involvement","room_id","updated_at","user_id") VALUES {} ON CONFLICT  DO NOTHING RETURNING "id""#,
+            r#"INSERT INTO "memberships" ("id","created_at","involvement","room_id","updated_at","user_id") VALUES {} ON CONFLICT  DO NOTHING RETURNING "id""#,
             rows.join(", ")
         );
+        // A row the conflict skips leaves its id unused.
+        let first_id = tx.conn().next_rowid("memberships")?;
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
-        for user_id in user_ids {
+        for (id, user_id) in (first_id..).zip(user_ids) {
+            values.push(id.into());
             values.push(involvement.to_string().into());
             values.push(room_id.into());
             values.push((*user_id).into());

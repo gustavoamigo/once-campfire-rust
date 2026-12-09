@@ -47,8 +47,8 @@ impl RichTextRecord {
     pub fn create(tx: &Tx<'_>, record_type: &str, record_id: i64, name: &str, body: &str) -> Result<Self> {
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "action_text_rich_texts" ("body", "created_at", "name", "record_id", "record_type", "updated_at") VALUES (?, ?, ?, ?, ?, ?) RETURNING "id""#,
-            params![body, now, name, record_id, record_type, now],
+            r#"INSERT INTO "action_text_rich_texts" ("id", "body", "created_at", "name", "record_id", "record_type", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("action_text_rich_texts")?, body, now, name, record_id, record_type, now],
             |r| r.get(0),
         )?;
         Ok(Self {

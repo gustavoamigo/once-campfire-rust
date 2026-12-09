@@ -270,8 +270,8 @@ impl Message {
         let now = tx.now();
         let client_message_id = attributes.client_message_id.unwrap_or_else(sql::uuid);
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "messages" ("client_message_id", "created_at", "creator_id", "room_id", "updated_at") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
-            params![client_message_id, now, attributes.creator_id, attributes.room_id, now],
+            r#"INSERT INTO "messages" ("id", "client_message_id", "created_at", "creator_id", "room_id", "updated_at") VALUES (?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("messages")?, client_message_id, now, attributes.creator_id, attributes.room_id, now],
             |r| r.get(0),
         )?;
         let mut message = Self {

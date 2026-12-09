@@ -2,12 +2,16 @@
 //! settings.
 //!
 //! `schema.sql` is `reference/db/schema.rb` in the PostgreSQL adapter's types: `t.integer` is
-//! `integer`, `t.bigint` and ids are `bigint`, `t.datetime` is `timestamp(6)` (UTC, without a
-//! zone, as Rails writes it), `t.string` is `character varying`. Two differences from what the
-//! adapter would make: ids are identity columns rather than `bigserial`, and foreign keys are
-//! `DEFERRABLE`, which lets the fixture loader defer them as SQLite's `defer_foreign_keys` did.
+//! `integer`, `t.bigint` and ids are `bigint`, `t.datetime` is `timestamp` (microseconds, UTC,
+//! without a zone, as Rails writes it), `t.string` is `character varying`. It is written to run
+//! on ByteCaskDB's server as well as on PostgreSQL, so it differs from what the adapter would make
+//! in four ways: ids are plain `bigint` keys that inserts name, as SQLite assigned them
+//! (`Connection::next_rowid`), rather than `bigserial`; references to them (`*_id`, `integer` in
+//! `schema.rb`) are `bigint` too, since ByteCaskDB's server joins columns of one type only;
+//! `accounts.settings` is `text`, not `json`; and the GIN index is [`SEARCH_INDEX`], made only
+//! where the server has GIN.
 //! FTS5's `message_search_index` is a table of the same two columns, `rowid` and `body` (the
-//! message's words, as FTS5 split them), with a GIN index over `to_tsvector('english', body)`
+//! message's words, as FTS5 split them), searched with `to_tsvector('english', body)`
 //! (see `models/message.rs`). Columns are in
 //! alphabetical order, as a fresh `db:prepare` loads them. All queries in this crate name their columns, so both work: most read them
 //! by name, and the hot models (`sql::columns!`) select a list of them and read by position in
@@ -44,17 +48,22 @@ pub const MIGRATION_VERSIONS: &[&str] = &[
 /// SHA1 of `reference/db/schema.rb`, which `db:schema:load` records in `ar_internal_metadata`.
 pub const SCHEMA_SHA1: &str = "f75da8dad38bfb179ffd757bd7a7c2b3f818bc29";
 
-/// Indexes this app adds to the Rails schema, created on boot when missing (new and existing
-/// databases alike). Additive only, so the database still works with the Rails image.
+/// The search index: GIN over the words of each message. Made with the schema where the server
+/// supports it; ByteCaskDB's server has no GIN, and searches the table without an index.
+pub const SEARCH_INDEX: &str =
+    r#"CREATE INDEX "index_message_search_index_on_body" ON "message_search_index" USING gin (to_tsvector('english', "body"))"#;
+
+/// Indexes this app adds to the Rails schema, created with it. Additive only, so the database
+/// still works with the Rails image.
 pub const ADDITIONS: &[&str] = &[
     // A room's messages are paged by `created_at` (`last_page`, `page_before`, `page_after`), and
     // with only `index_messages_on_room_id` every room page sorted the room's whole history:
     // 60 ms at 236k messages, against 0.02 ms with this index.
-    r#"CREATE INDEX IF NOT EXISTS "index_messages_on_room_id_and_created_at" ON "messages" ("room_id", "created_at")"#,
+    r#"CREATE INDEX "index_messages_on_room_id_and_created_at" ON "messages" ("room_id", "created_at")"#,
     // A refresh asks for the room's messages updated since the page loaded (`page_updated_since`),
     // usually a handful, and with nothing on `updated_at` it walked the whole room by `created_at`
     // looking for them: 200 ms at 1M messages, against under 1 ms with this index.
-    r#"CREATE INDEX IF NOT EXISTS "index_messages_on_room_id_and_updated_at" ON "messages" ("room_id", "updated_at")"#,
+    r#"CREATE INDEX "index_messages_on_room_id_and_updated_at" ON "messages" ("room_id", "updated_at")"#,
 ];
 
 /// `timeout: 5000` in `config/database.yml`, SQLite's busy timeout, here the longest a statement
@@ -63,7 +72,8 @@ pub const LOCK_TIMEOUT_MS: u64 = 5000;
 
 /// Per-connection settings. The connection already runs in UTC (`campfire_pg`).
 pub fn configure_connection(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!("SET lock_timeout = {LOCK_TIMEOUT_MS}"))?;
+    // ByteCaskDB's server has no lock waits, and no lock_timeout.
+    conn.execute_if_supported(&format!("SET lock_timeout = {LOCK_TIMEOUT_MS}"))?;
     Ok(())
 }
 
@@ -77,7 +87,7 @@ pub enum Prepared {
 
 /// `bin/rails db:prepare`: loads the schema into an empty database, or verifies an
 /// existing one is fully migrated. We don't port migrations, so a database with pending
-/// migrations is an error (boot the Rails image once to migrate it). Then adds [`ADDITIONS`].
+/// migrations is an error (boot the Rails image once to migrate it).
 pub fn prepare(conn: &mut Connection, environment: &str, clock: &dyn Clock) -> Result<Prepared> {
     let prepared = if table_exists(conn, "schema_migrations")? {
         let pending = pending_migrations(conn)?;
@@ -89,9 +99,6 @@ pub fn prepare(conn: &mut Connection, environment: &str, clock: &dyn Clock) -> R
         load_schema(conn, environment, clock)?;
         Prepared::Loaded
     };
-    for addition in ADDITIONS {
-        conn.execute_batch(addition)?;
-    }
     Ok(prepared)
 }
 
@@ -109,6 +116,10 @@ pub fn pending_migrations(conn: &Connection) -> Result<Vec<&'static str>> {
 fn load_schema(conn: &mut Connection, environment: &str, clock: &dyn Clock) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA_SQL)?;
+    for addition in ADDITIONS {
+        tx.execute_batch(addition)?;
+    }
+    tx.execute_in_transaction_if_supported(SEARCH_INDEX)?;
 
     // `assume_migrated_upto_version` inserts the current version, then the rest newest first.
     for version in MIGRATION_VERSIONS.iter().rev() {
@@ -139,8 +150,14 @@ fn set_internal_metadata(conn: &Connection, key: &str, value: &str, now: Timesta
     Ok(())
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
-    Ok(conn.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?")?.exists([name])?)
+/// Whether the table exists, asked by preparing a statement that reads it: ByteCaskDB's server
+/// has no `information_schema`.
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    match conn.prepare(&format!(r#"SELECT 1 FROM "{name}" LIMIT 0"#)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.sqlstate() == Some(&rusqlite::SqlState::UNDEFINED_TABLE) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]
@@ -190,50 +207,40 @@ mod tests {
 
     /// The plan PostgreSQL picks when it may not scan a whole table (nor, with `sorts: false`,
     /// sort what an index could have given in order), which on these empty tables shows whether
-    /// an index serves the query.
-    fn query_plan(conn: &Connection, sql: &str, params: impl rusqlite::Params, sorts: bool) -> String {
-        conn.execute_batch(if sorts { "SET enable_seqscan = off" } else { "SET enable_seqscan = off; SET enable_sort = off" }).unwrap();
+    /// an index serves the query. `None` on ByteCaskDB's server, which has neither planner
+    /// settings nor `EXPLAIN`: these tests are about PostgreSQL's plans.
+    fn query_plan(conn: &Connection, sql: &str, params: impl rusqlite::Params, sorts: bool) -> Option<String> {
+        if !conn.execute_if_supported("SET enable_seqscan = off").unwrap() {
+            return None;
+        }
+        if !sorts {
+            conn.execute_batch("SET enable_sort = off").unwrap();
+        }
         let mut stmt = conn.prepare(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
         let rows = stmt.query_map(params, |r| r.get::<_, String>(0)).unwrap();
         let plan = rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("; ");
         conn.execute_batch("RESET enable_seqscan; RESET enable_sort").unwrap();
-        plan
+        Some(plan)
     }
 
     #[test]
-    fn prepare_adds_the_room_paging_index_to_new_and_existing_databases() {
+    fn prepare_adds_the_room_paging_index() {
         let last_page = r#"SELECT * FROM "messages" WHERE "room_id" = 1 ORDER BY "created_at" DESC LIMIT 40"#;
         let mut conn = Connection::open_scratch().unwrap();
         prepare(&mut conn, "production", &SystemClock).unwrap();
-        let plan = query_plan(&conn, last_page, [], false);
+        let Some(plan) = query_plan(&conn, last_page, [], false) else { return };
         assert!(plan.contains("index_messages_on_room_id_and_created_at") && !plan.contains("Sort"), "{plan}");
-
-        // A database the Rails app created doesn't have it until the app boots on it.
-        conn.execute_batch(r#"DROP INDEX "index_messages_on_room_id_and_created_at""#).unwrap();
-        assert!(query_plan(&conn, last_page, [], false).contains("Sort"));
-        assert_eq!(prepare(&mut conn, "production", &SystemClock).unwrap(), Prepared::UpToDate);
-        assert!(!query_plan(&conn, last_page, [], false).contains("Sort"));
     }
 
     /// A refresh finds the few messages updated since through `updated_at`, rather than walking
     /// the room by `created_at` looking for them.
     #[test]
-    fn prepare_adds_the_refresh_index_to_new_and_existing_databases() {
+    fn prepare_adds_the_refresh_index() {
         let updated_since = crate::models::message::page_updated_since_sql(0);
-        let uses_index = |conn: &Connection| {
-            let plan = query_plan(conn, &updated_since, rusqlite::params![1, "2026-01-01 00:00:00"], true);
-            (plan.contains("index_messages_on_room_id_and_updated_at") && plan.contains("(updated_at > "), plan)
-        };
         let mut conn = Connection::open_scratch().unwrap();
         prepare(&mut conn, "production", &SystemClock).unwrap();
-        let (used, plan) = uses_index(&conn);
-        assert!(used, "{plan}");
-
-        conn.execute_batch(r#"DROP INDEX "index_messages_on_room_id_and_updated_at""#).unwrap();
-        assert!(!uses_index(&conn).0);
-        assert_eq!(prepare(&mut conn, "production", &SystemClock).unwrap(), Prepared::UpToDate);
-        let (used, plan) = uses_index(&conn);
-        assert!(used, "{plan}");
+        let Some(plan) = query_plan(&conn, &updated_since, rusqlite::params![1, "2026-01-01 00:00:00"], true) else { return };
+        assert!(plan.contains("index_messages_on_room_id_and_updated_at") && plan.contains("(updated_at > "), "{plan}");
     }
 
     #[test]

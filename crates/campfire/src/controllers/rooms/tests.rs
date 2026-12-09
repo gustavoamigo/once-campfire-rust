@@ -54,8 +54,8 @@ async fn a_membership_of_a_missing_room_is_a_server_error() {
     app.db()
         .write(move |tx| {
             tx.conn().execute(
-                "INSERT INTO memberships (room_id, user_id, created_at, updated_at) VALUES (?1, ?2, '2026-01-01', '2026-01-01')",
-                [missing_room, DAVID],
+                "INSERT INTO memberships (id, room_id, user_id, created_at, updated_at) VALUES (?3, ?1, ?2, '2026-01-01', '2026-01-01')",
+                [missing_room, DAVID, tx.conn().next_rowid("memberships")?],
             )?;
             Ok(())
         })

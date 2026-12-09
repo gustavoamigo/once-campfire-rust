@@ -127,7 +127,7 @@ pub struct UserChanges {
     pub bot_token: Option<Option<String>>,
 }
 
-const INSERT: &str = r#"INSERT INTO "users" ("bio", "bot_token", "created_at", "email_address", "name", "password_digest", "role", "status", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING "id""#;
+const INSERT: &str = r#"INSERT INTO "users" ("id", "bio", "bot_token", "created_at", "email_address", "name", "password_digest", "role", "status", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING "id""#;
 
 columns! {
     User, "users", user_columns {
@@ -319,6 +319,7 @@ impl User {
         let id: i64 = tx.conn().query_row_cached(
             INSERT,
             params![
+                tx.conn().next_rowid("users")?,
                 attributes.bio,
                 attributes.bot_token,
                 now,
@@ -629,12 +630,14 @@ fn grant_membership_to_open_rooms(tx: &mut Tx<'_>, user_id: i64) -> Result<()> {
     let room_ids: Vec<i64> =
         query_all(tx.conn(), r#"SELECT "rooms"."id" FROM "rooms" WHERE "rooms"."type" = ?"#, ["Rooms::Open"], |r| r.get(0))?;
     for room_ids in room_ids.chunks(crate::models::room::MEMBERSHIP_INSERT_BATCH) {
-        let rows: Vec<String> = room_ids.iter().map(|_| format!("({DB_NOW}, ?, {DB_NOW}, ?)")).collect();
+        let rows: Vec<String> = room_ids.iter().map(|_| format!("(?, {DB_NOW}, ?, {DB_NOW}, ?)")).collect();
         let sql = format!(
-            r#"INSERT INTO "memberships" ("created_at","room_id","updated_at","user_id") VALUES {} ON CONFLICT  DO NOTHING RETURNING "id""#,
+            r#"INSERT INTO "memberships" ("id","created_at","room_id","updated_at","user_id") VALUES {} ON CONFLICT  DO NOTHING RETURNING "id""#,
             rows.join(", ")
         );
-        let values: Vec<i64> = room_ids.iter().flat_map(|room_id| [*room_id, user_id]).collect();
+        // A row the conflict skips leaves its id unused.
+        let first_id = tx.conn().next_rowid("memberships")?;
+        let values: Vec<i64> = (first_id..).zip(room_ids).flat_map(|(id, room_id)| [id, *room_id, user_id]).collect();
         let mut stmt = tx.conn().prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
         while rows.next()?.is_some() {}

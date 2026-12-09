@@ -77,8 +77,8 @@ impl Session {
         let last_active_at = tx.now();
         let token = sql::base58(24);
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "sessions" ("created_at", "ip_address", "last_active_at", "token", "updated_at", "user_agent", "user_id") VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
-            params![now, ip_address, last_active_at, token, now, user_agent, user_id],
+            r#"INSERT INTO "sessions" ("id", "created_at", "ip_address", "last_active_at", "token", "updated_at", "user_agent", "user_id") VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("sessions")?, now, ip_address, last_active_at, token, now, user_agent, user_id],
             |r| r.get(0),
         )?;
         Ok(Self {

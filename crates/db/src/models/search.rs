@@ -70,8 +70,8 @@ impl Search {
     fn create(tx: &mut Tx<'_>, user_id: i64, query: &str) -> Result<Self> {
         let now = tx.now();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "searches" ("created_at", "query", "updated_at", "user_id") VALUES (?, ?, ?, ?) RETURNING "id""#,
-            params![now, query, now, user_id],
+            r#"INSERT INTO "searches" ("id", "created_at", "query", "updated_at", "user_id") VALUES (?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("searches")?, now, query, now, user_id],
             |r| r.get(0),
         )?;
         trim_recent_searches(tx, user_id)?;
@@ -91,10 +91,13 @@ impl Search {
 
 /// `user.searches.excluding(user.searches.ordered.limit(10)).destroy_all`
 fn trim_recent_searches(tx: &Tx<'_>, user_id: i64) -> Result<()> {
+    // The limit is written into the statement: ByteCaskDB's server takes only a constant there.
     let keep: Vec<i64> = query_all(
         tx.conn(),
-        r#"SELECT "searches"."id" FROM "searches" WHERE "searches"."user_id" = ? ORDER BY "searches"."updated_at" DESC LIMIT ?"#,
-        params![user_id, RECENT_SEARCHES],
+        &format!(
+            r#"SELECT "searches"."id" FROM "searches" WHERE "searches"."user_id" = ? ORDER BY "searches"."updated_at" DESC LIMIT {RECENT_SEARCHES}"#
+        ),
+        params![user_id],
         |r| r.get(0),
     )?;
     let sql = format!(

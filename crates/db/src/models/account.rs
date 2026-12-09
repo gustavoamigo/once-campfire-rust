@@ -135,8 +135,8 @@ impl Account {
         let join_code = generate_join_code();
         let settings = AccountSettings::from_column(None).to_json();
         let id: i64 = tx.conn().query_row_cached(
-            r#"INSERT INTO "accounts" ("created_at", "custom_styles", "join_code", "name", "settings", "singleton_guard", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
-            params![now, None::<String>, join_code, name, settings, 0, now],
+            r#"INSERT INTO "accounts" ("id", "created_at", "custom_styles", "join_code", "name", "settings", "singleton_guard", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING "id""#,
+            params![tx.conn().next_rowid("accounts")?, now, None::<String>, join_code, name, settings, 0, now],
             |r| r.get(0),
         )?;
         Self::find(tx.conn(), id)

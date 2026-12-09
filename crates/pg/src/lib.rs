@@ -124,8 +124,48 @@ impl Connection {
     pub fn connect(params: &str) -> Result<Self> {
         let client = client::connect(params)?;
         let conn = Connection { client, cache: RefCell::default(), cache_capacity: Cell::new(DEFAULT_CACHE_CAPACITY), scratch: None };
-        conn.execute_batch("SET TIME ZONE 'UTC'")?;
+        // ByteCaskDB's server runs in UTC only, and takes no SET of it.
+        let zone: String = conn.query_row("SHOW TimeZone", [], |row| row.get(0))?;
+        if zone != "UTC" {
+            conn.execute_batch("SET TIME ZONE 'UTC'")?;
+        }
         Ok(conn)
+    }
+
+    /// The id SQLite gives a row inserted without one: one past the table's largest `id`, or 1.
+    /// The schema has no identity columns or sequences, which ByteCaskDB's server lacks, so
+    /// inserts name their id. The caller inserts it in the same transaction; a concurrent writer
+    /// taking the same id makes one insert fail with `23505`, where SQLite's single writer never
+    /// raced.
+    pub fn next_rowid(&self, table: &str) -> Result<i64> {
+        let last: Option<i64> =
+            self.query_row(&format!(r#"SELECT "id" FROM "{table}" ORDER BY "id" DESC LIMIT 1"#), [], |row| row.get(0)).optional()?;
+        Ok(last.map_or(1, |id| id + 1))
+    }
+
+    /// Runs a statement only PostgreSQL needs, such as `SET lock_timeout` or a GIN index, outside
+    /// a transaction: `false`, with nothing changed, when the server doesn't support it. ByteCaskDB's
+    /// server answers `0A000` for what it refuses and `42601` for syntax it hasn't built; on
+    /// PostgreSQL a `42601` would hide a typo, so the statements given here are each exercised by
+    /// the tests on PostgreSQL.
+    pub fn execute_if_supported(&self, sql: &str) -> Result<bool> {
+        match self.execute_batch(sql) {
+            Ok(()) => Ok(true),
+            Err(error) if matches!(error.sqlstate(), Some(&SqlState::FEATURE_NOT_SUPPORTED | &SqlState::SYNTAX_ERROR)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// [`Connection::execute_if_supported`] inside a transaction, under a savepoint so that a
+    /// refusal leaves the transaction usable.
+    pub fn execute_in_transaction_if_supported(&self, sql: &str) -> Result<bool> {
+        self.execute_batch("SAVEPOINT if_supported")?;
+        let supported = self.execute_if_supported(sql);
+        match supported {
+            Ok(true) => self.execute_batch("RELEASE SAVEPOINT if_supported")?,
+            _ => self.execute_batch("ROLLBACK TO SAVEPOINT if_supported; RELEASE SAVEPOINT if_supported")?,
+        }
+        supported
     }
 
     /// A connection to an empty database of its own, dropped with the connection: what tests
@@ -137,9 +177,15 @@ impl Connection {
         Ok(conn)
     }
 
-    /// Runs statements with no parameters, separated by `;`.
+    /// Runs statements with no parameters, separated by `;`, one query each: ByteCaskDB's server
+    /// takes one statement per query. Outside a transaction each commits on its own, where
+    /// PostgreSQL ran a batch as one; the app's batches are single settings, or run in a
+    /// transaction.
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        Ok(block_on(self.client.batch_execute(sql))?)
+        for statement in sql::split_statements(sql) {
+            block_on(self.client.batch_execute(&statement))?;
+        }
+        Ok(())
     }
 
     pub fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {

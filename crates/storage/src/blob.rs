@@ -88,8 +88,8 @@ impl NewBlob {
     pub fn insert(self, conn: &Connection, created_at: jiff::Timestamp) -> Result<Blob> {
         let created_at = format_timestamp(created_at);
         let id = conn.query_row(
-            "INSERT INTO active_storage_blobs (key, filename, content_type, metadata, service_name, byte_size, checksum, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
+            "INSERT INTO active_storage_blobs (id, key, filename, content_type, metadata, service_name, byte_size, checksum, created_at) \
+             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
             params![
                 self.key,
                 self.filename.raw(),
@@ -98,7 +98,8 @@ impl NewBlob {
                 self.service_name,
                 self.byte_size,
                 self.checksum,
-                created_at
+                created_at,
+                conn.next_rowid("active_storage_blobs")?
             ],
             |row| row.get(0),
         )?;
@@ -245,8 +246,8 @@ pub fn insert_attachment(
     created_at: jiff::Timestamp,
 ) -> Result<i64> {
     Ok(conn.query_row(
-        "INSERT INTO active_storage_attachments (name, record_type, record_id, blob_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
-        params![name, record_type, record_id, blob_id, format_timestamp(created_at)],
+        "INSERT INTO active_storage_attachments (id, name, record_type, record_id, blob_id, created_at) VALUES (?6, ?1, ?2, ?3, ?4, ?5) RETURNING id",
+        params![name, record_type, record_id, blob_id, format_timestamp(created_at), conn.next_rowid("active_storage_attachments")?],
         |row| row.get(0),
     )?)
 }
@@ -273,8 +274,8 @@ pub fn find_variant_record(conn: &Connection, blob_id: i64, variation_digest: &s
 pub fn insert_variant_record(conn: &Connection, blob_id: i64, variation_digest: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "INSERT INTO active_storage_variant_records (blob_id, variation_digest) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING id",
-            params![blob_id, variation_digest],
+            "INSERT INTO active_storage_variant_records (id, blob_id, variation_digest) VALUES (?3, ?1, ?2) ON CONFLICT DO NOTHING RETURNING id",
+            params![blob_id, variation_digest, conn.next_rowid("active_storage_variant_records")?],
             |row| row.get(0),
         )
         .optional()?)
